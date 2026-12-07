@@ -1,0 +1,120 @@
+"""Deterministic research rules, not calibrated trading probabilities."""
+import math,time,hashlib
+from decimal import Decimal, ROUND_FLOOR, ROUND_CEILING
+import numpy as np
+
+TF={'1m':60,'3m':180,'5m':300,'15m':900,'30m':1800,'1h':3600,'4h':14400,'1d':86400}
+DEFAULT={'capital':1000.,'risk':10.,'leverage':3.,'allocation':1000.,'rr':2.,'min_score':80,'min_turnover':100000.,'max_spread_bps':20.,'slippage_bps':5.,'funding_reserve_bps':5.,'fx':85.,'daily_loss':30.,'portfolio_risk':20.,'max_positions':2,'interval':300,'auto':False,'kill':False,'news_blackout':True,'paper_capital':1000.,'partial_pct':50.,'cooldown_losses':3,'news_blackout_minutes':60}
+
+def num(x,default=None):
+    try:
+        v=float(x); return v if math.isfinite(v) else default
+    except (TypeError,ValueError,OverflowError): return default
+
+def candles(rows,seconds,now=None):
+    now=time.time() if now is None else now; out={}
+    for r in rows:
+        try:
+            t=int(r['time']); o,h,l,c,v=[float(r[k]) for k in ('open','high','low','close','volume')]
+            if t%seconds or t+seconds>now or not all(map(math.isfinite,[o,h,l,c,v])) or min(o,h,l,c)<=0 or v<0 or h<max(o,c,l) or l>min(o,c): continue
+            out[t]={'time':t,'open':o,'high':h,'low':l,'close':c,'volume':v}
+        except (KeyError,TypeError,ValueError,OverflowError): continue
+    return [out[t] for t in sorted(out)]
+
+def contiguous(rows,step,n=210):
+    return len(rows)>=n and all(b['time']-a['time']==step for a,b in zip(rows[-n:],rows[-n+1:]))
+
+def ema(a,n):
+    a=np.asarray(a,float); out=np.empty(len(a)); out[0]=a[0]; k=2/(n+1)
+    for i in range(1,len(a)): out[i]=k*a[i]+(1-k)*out[i-1]
+    return out
+
+def wilder(a,n):
+    out=np.empty(len(a)); out[0]=a[0]
+    for i in range(1,len(a)):out[i]=(out[i-1]*(n-1)+a[i])/n
+    return out
+
+def indicators(rows):
+    o,h,l,c,v=[np.array([r[k] for r in rows],float) for k in ('open','high','low','close','volume')]; p=c[-1]
+    es={n:ema(c,n) for n in (9,20,50,100,200)}; prev=np.r_[c[0],c[:-1]]; tr=np.maximum(h-l,np.maximum(abs(h-prev),abs(l-prev))); atr=wilder(tr,14)
+    d=np.diff(c,prepend=c[0]); up=wilder(np.maximum(d,0),14); dn=wilder(np.maximum(-d,0),14); rsi=100*up/np.maximum(up+dn,1e-15); rsi=np.where(up+dn==0,50,rsi)
+    plus=np.diff(h,prepend=h[0]); minus=-np.diff(l,prepend=l[0]); pd=100*wilder(np.where((plus>minus)&(plus>0),plus,0),14)/np.maximum(atr,1e-15); md=100*wilder(np.where((minus>plus)&(minus>0),minus,0),14)/np.maximum(atr,1e-15); adx=wilder(100*abs(pd-md)/np.maximum(pd+md,1e-15),14)
+    mac=ema(c,12)-ema(c,26); hist=mac-ema(mac,9); mid=np.mean(c[-20:]); sd=np.std(c[-20:]); width=4*sd/mid; oldwidth=4*np.std(c[-40:-20])/np.mean(c[-40:-20]); sr=rsi[-14:]; obv=np.cumsum(np.sign(d)*v); rv=v[-1]/max(np.mean(v[-21:-1]),1e-15); vw=float(np.sum(((h+l+c)/3)[-24:]*v[-24:])/max(np.sum(v[-24:]),1e-15)); swing_hi=float(max(h[-21:-1])); swing_lo=float(min(l[-21:-1])); prev_hi=float(max(h[-22:-2])); prev_lo=float(min(l[-22:-2]));
+    # Supertrend trailing bands
+    upper=(h+l)/2+3*atr; lower=(h+l)/2-3*atr; st=upper[0]; direction=-1
+    for i in range(1,len(c)):
+        if upper[i]>=upper[i-1] and c[i-1]<=upper[i-1]:upper[i]=upper[i-1]
+        if lower[i]<=lower[i-1] and c[i-1]>=lower[i-1]:lower[i]=lower[i-1]
+        if direction==-1 and c[i]>upper[i]:direction=1
+        elif direction==1 and c[i]<lower[i]:direction=-1
+        st=lower[i] if direction==1 else upper[i]
+    trend=1 if es[20][-1]>es[50][-1]>es[200][-1] else -1 if es[20][-1]<es[50][-1]<es[200][-1] else 0
+    ret=np.diff(np.log(c[-21:]));
+    return {**{f'ema{n}':float(a[-1]) for n,a in es.items()},'price':float(p),'atr':float(atr[-1]),'atr_pct':float(atr[-1]/p*100),'rsi':float(rsi[-1]),'adx':float(adx[-1]),'plus_di':float(pd[-1]),'minus_di':float(md[-1]),'macd':float(mac[-1]),'macd_hist':float(hist[-1]),'macd_prev':float(hist[-2]),'stoch_rsi':float((sr[-1]-min(sr))/max(max(sr)-min(sr),1e-15)),'roc':float(p/c[-11]-1),'obv_change':float(obv[-1]-obv[-6]),'relative_volume':float(rv),'vwap24':vw,'bb_mid':float(mid),'bb_upper':float(mid+2*sd),'bb_lower':float(mid-2*sd),'bb_width':float(width),'compression':bool(width<oldwidth*.8),'prior_compression':bool(oldwidth<4*np.std(c[-60:-40])/np.mean(c[-60:-40])*.8),'volatility':float(np.std(ret)),'support':swing_lo,'resistance':swing_hi,'trend':trend,'supertrend':float(st),'supertrend_direction':direction,'ema_slope':float(es[20][-1]-es[20][-6]),'break_up':bool(p>swing_hi),'break_down':bool(p<swing_lo),'sweep_up':bool(h[-1]>swing_hi and p<swing_hi),'sweep_down':bool(l[-1]<swing_lo and p>swing_lo),'retest_up':bool(c[-2]>prev_hi and l[-1]<=prev_hi+atr[-1]*.3 and p>prev_hi),'retest_down':bool(c[-2]<prev_lo and h[-1]>=prev_lo-atr[-1]*.3 and p<prev_lo),'bull_candle':bool(p>o[-1]),'bear_candle':bool(p<o[-1]),'abnormal':bool(tr[-1]>atr[-1]*4),'higher_structure':bool(max(h[-10:])>max(h[-20:-10]) and min(l[-10:])>min(l[-20:-10])),'lower_structure':bool(max(h[-10:])<max(h[-20:-10]) and min(l[-10:])<min(l[-20:-10])),'fvg_up':bool(l[-1]>h[-3]),'fvg_down':bool(h[-1]<l[-3])}
+
+def regime(i):
+    if i['abnormal']:return 'Abnormal volatility'
+    if i['compression']:return 'Compression'
+    if i['adx']>=25 and i['trend']:return 'Bullish trend' if i['trend']==1 else 'Bearish trend'
+    if i['adx']<20:return 'Range'
+    return 'Weak / mixed'
+
+def strategies(i,h):
+    res=[]; rg=regime(h)
+    for s in (1,-1):
+        bull=s==1; trend=h['trend']==s and h['adx']>=20; momentum=s*i['macd_hist']>0 and s*i['roc']>0; candle=i['bull_candle'] if bull else i['bear_candle']; br=i['break_up'] if bull else i['break_down']; rt=i['retest_up'] if bull else i['retest_down']; sweep=i['sweep_down'] if bull else i['sweep_up']; vol=i['relative_volume']>=1.25; pull=abs(i['price']-i['ema20'])<=i['atr']*1.2; r=i['rsi']; direction='LONG' if bull else 'SHORT'
+        checks=[('Trend continuation',trend and pull and momentum and candle),('Breakout & retest',trend and rt and candle and i['relative_volume']>=1),('Momentum expansion',trend and momentum and vol and (r>55 if bull else r<45)),('Mean reversion',rg=='Range' and (r<35 if bull else r>65) and candle),('Liquidity sweep reversal',sweep and candle and rg in ('Range','Weak / mixed')),('Compression breakout',i['prior_compression'] and br and vol and h['trend'] in (0,s))]
+        for name,ok in checks:
+            if ok:res.append((direction,name))
+    return res
+
+def score(i,h,direction,ticker,context=None):
+    s=1 if direction=='LONG' else -1; context=context or {}; q=ticker.get('quotes') or {}; b=num(q.get('best_bid')); a=num(q.get('best_ask')); f=num(ticker.get('funding_rate')); oi=num(ticker.get('oi')); checks=[('Higher timeframe trend',h['trend']==s,15,'technical'),('Directional momentum',s*i['macd_hist']>0 and s*i['roc']>0,10,'technical'),('Directional trend strength',i['supertrend_direction']==s and i['adx']>=20,10,'technical'),('Price structure',i['higher_structure'] if s==1 else i['lower_structure'],12,'structure'),('Price vs rolling VWAP',s*(i['price']-i['vwap24'])>0,8,'structure'),('Relative volume',i['relative_volume']>=1.15,10,'volume'),('Tight quote spread',bool(a and b and a>=b and (a-b)/((a+b)/2)<.001),5,'volume'),('Funding not crowded',abs(f)<.001 if f is not None and oi is not None else None,5,'volume'),('Relevant news direction',context.get('news'),15,'news'),('Market context alignment',context.get('macro'),10,'macro')]; total=sum(w for _,x,w,_ in checks if x is not None and bool(x)); coverage=sum(w for _,x,w,_ in checks if x is not None); return {'score':total,'coverage':coverage,'evidence':[{'name':n,'state':'Unavailable' if x is None else 'Pass' if x else 'Fail','weight':w,'group':g} for n,x,w,g in checks],'probability':'Not validated'}
+
+def tickround(p,tick,up):
+    a,b=Decimal(str(p)),Decimal(str(tick));return float((a/b).to_integral_value(rounding=ROUND_CEILING if up else ROUND_FLOOR)*b)
+
+def spec(p):
+    asset=(p.get('underlying_asset') or {}).get('symbol'); quote=(p.get('quoting_asset') or {}).get('symbol'); multiplier=num(p.get('contract_value')); tick=num(p.get('tick_size')); fee=num(p.get('taker_commission_rate')); im=num(p.get('initial_margin')); mm=num(p.get('maintenance_margin'))
+    if p.get('notional_type')!='vanilla' or p.get('is_quanto') is not False or quote!='USD' or p.get('contract_unit_currency')!=asset or not all(x is not None and x>0 for x in (multiplier,tick,im,mm)) or fee is None or fee<0:raise ValueError('Unsupported or incomplete linear USD contract specification')
+    return {'multiplier':multiplier,'tick':tick,'fee':fee*1.18,'im':im/100,'mm':mm/100,'limit':num(p.get('position_size_limit'),1),'minimum':num(p.get('minimum_order_size'),1),'step':num(p.get('size_increment'),1)}
+
+def pnl(entry,exit,qty,side,m,fx,fee,slip,funding):
+    gross=(exit-entry)*(1 if side=='LONG' else -1)*qty*m*fx; costs=(entry+exit)*qty*m*fx*(fee+slip)+entry*qty*m*fx*funding; return gross,gross-costs,costs
+
+def size_trade(product,entry,stop,target,direction,cfg,spread_bps=0,available=None):
+    x=spec(product); m,tick,fee=x['multiplier'],x['tick'],x['fee']; fx=cfg['fx']; s=1 if direction=='LONG' else -1; lev=min(cfg['leverage'],1/x['im']); entry=tickround(entry,tick,s==1); stop=tickround(stop,tick,s==-1); target=tickround(target,tick,s==-1)
+    if min(entry,stop,target)<=0 or s*(entry-stop)<=0 or s*(target-entry)<=0:raise ValueError('Invalid stop/target geometry')
+    slip=(cfg['slippage_bps']+spread_bps/2)/10000; funding=cfg['funding_reserve_bps']/10000; _,loss,_=pnl(entry,stop,1,direction,m,fx,fee,slip,funding); _,reward,_=pnl(entry,target,1,direction,m,fx,fee,slip,funding); risk=-loss; rr=reward/risk; margin=entry*m*fx/lev+entry*m*fx*(fee+slip+funding)
+    if rr+1e-9<cfg['rr']:raise ValueError('Net risk/reward below threshold')
+    if abs(entry-stop)/entry >= .7*(1/lev-x['mm']):raise ValueError('Stop too close to estimated liquidation boundary')
+    budget=min(cfg['capital'],cfg['allocation'],available if available is not None else cfg['capital']); q=math.floor(min(cfg['risk']/risk,budget/margin,x['limit'])/x['step'])*x['step']
+    if q<x['minimum'] or q<1:raise ValueError('Minimum contract exceeds risk or margin budget')
+    return {'entry':entry,'stop':stop,'target':target,'target1':tickround(entry+s*abs(entry-stop),tick,s==-1),'target2':target,'qty':q,'risk':risk*q,'reward':reward*q,'rr':rr,'margin':margin*q,'leverage':lev,'multiplier':m,'fx':fx,'fee':fee,'slip':slip,'funding':funding,'fee_estimate':(entry+target)*q*m*fx*fee,'slippage_estimate':(entry+target)*q*m*fx*slip,'funding_estimate':entry*q*m*fx*funding}
+
+def setup(product,ticker,i,h,cfg,context=None,available=None):
+    p=i['price']; q=ticker.get('quotes') or {}; bid=num(q.get('best_bid')); ask=num(q.get('best_ask')); live=num(ticker.get('close')); 
+    if not bid or not ask or not live or ask<bid:raise ValueError('Missing executable quotes')
+    spread=(ask-bid)/((ask+bid)/2)*10000
+    if spread>cfg['max_spread_bps']:raise ValueError('Wide spread')
+    if i['abnormal'] or h['abnormal'] or i['atr_pct']>4:raise ValueError('Abnormal volatility')
+    if abs(live-p)>i['atr']*.6:raise ValueError('Price moved away from confirmed close')
+    candidates=strategies(i,h)
+    if not candidates:raise ValueError('No strategy confirmation')
+    result=[]
+    for direction,name in candidates:
+        s=1 if direction=='LONG' else -1; entry=ask if s==1 else bid; dist=max(i['atr']*1.5,entry-i['support'] if s==1 else i['resistance']-entry); stop=entry-s*dist; target=entry+s*dist*(cfg['rr']+.65); ctx=context(direction) if callable(context) else context; sc=score(i,h,direction,ticker,ctx); row={'direction':direction,'strategy':name,'price':live,'regime':regime(h),**sc,'status':'Watchlist','reason':'Research score below qualification threshold'}
+        try:
+            risk=size_trade(product,entry,stop,target,direction,cfg,spread,available);row.update(risk)
+            if sc['score']>=cfg['min_score'] and sc['coverage']>=80 and not cfg['kill']:row.update(status='Qualified',reason='Rules and estimated risk passed; probability not validated')
+        except ValueError as e:row['reason']=str(e);row['status']='Rejected'
+        result.append(row)
+    return max(result,key=lambda r:(r['status']=='Qualified',r['score']))
+
+def trade_status(t,price):
+    s=1 if t['direction']=='LONG' else -1
+    if s*(price-t['stop'])<=0:return 'STOP-LOSS REACHED'
+    if s*(price-t['target'])>=0:return 'TARGET REACHED'
+    if s*(price-t['target1'])>=0 and not t.get('partial_done'):return 'PARTIAL EXIT CONSIDERATION'
+    if s*(price-t['entry'])>=abs(t['entry']-t['initial_stop'])*.75:return 'MOVE STOP TO BREAKEVEN CONSIDERATION'
+    return 'HOLD'
