@@ -85,11 +85,15 @@ def spec(p):
 def pnl(entry,exit,qty,side,m,fx,fee,slip,funding):
     gross=(exit-entry)*(1 if side=='LONG' else -1)*qty*m*fx; costs=(entry+exit)*qty*m*fx*(fee+slip)+entry*qty*m*fx*funding; return gross,gross-costs,costs
 
+class RiskRejection(ValueError):
+    def __init__(self,message,diagnostics):
+        super().__init__(message);self.diagnostics=diagnostics
+
 def size_trade(product,entry,stop,target,direction,cfg,spread_bps=0,available=None):
     x=spec(product); m,tick,fee=x['multiplier'],x['tick'],x['fee']; fx=cfg['fx']; s=1 if direction=='LONG' else -1; lev=min(cfg['leverage'],1/x['im']); entry=tickround(entry,tick,s==1); stop=tickround(stop,tick,s==-1); target=tickround(target,tick,s==-1)
     if min(entry,stop,target)<=0 or s*(entry-stop)<=0 or s*(target-entry)<=0:raise ValueError('Invalid stop/target geometry')
     slip=(cfg['slippage_bps']+spread_bps/2)/10000; funding=cfg['funding_reserve_bps']/10000; _,loss,_=pnl(entry,stop,1,direction,m,fx,fee,slip,funding); _,reward,_=pnl(entry,target,1,direction,m,fx,fee,slip,funding); risk=-loss; rr=reward/risk; margin=entry*m*fx/lev+entry*m*fx*(fee+slip+funding)
-    if rr+1e-9<cfg['rr']:raise ValueError('Net risk/reward below threshold')
+    if rr+1e-9<cfg['rr']:raise RiskRejection('Net risk/reward below threshold',{'diagnostic_rr':rr,'required_rr':cfg['rr'],'diagnostic_stop_distance_pct':abs(entry-stop)/entry*100})
     if abs(entry-stop)/entry >= .7*(1/lev-x['mm']):raise ValueError('Stop too close to estimated liquidation boundary')
     budget=min(cfg['capital'],cfg['allocation'],available if available is not None else cfg['capital']); q=math.floor(min(cfg['risk']/risk,budget/margin,x['limit'])/x['step'])*x['step']
     if q<x['minimum'] or q<1:raise ValueError('Minimum contract exceeds risk or margin budget')
@@ -103,8 +107,11 @@ def setup(product,ticker,i,h,cfg,context=None,available=None):
     if i['abnormal'] or h['abnormal'] or i['atr_pct']>4:raise ValueError('Abnormal volatility')
     candidates=strategies(i,h)
     if not candidates:
-        diagnostic=max((score(i,h,d,ticker,context(d) if callable(context) else context) for d in ('LONG','SHORT')),key=lambda x:x['core_score'])
-        return {'price':live,'status':'No setup','reason':'No strategy confirmation; indicators evaluated','diagnostic_evidence':diagnostic['evidence'],'strategy_tests':strategy_checks(i,h)}
+        tests=strategy_checks(i,h)
+        scored={d:score(i,h,d,ticker,context(d) if callable(context) else context) for d in ('LONG','SHORT')}
+        closest=max(tests,key=lambda x:(x['passed']/x['total'],scored[x['direction']]['core_score']))
+        diagnostic=scored[closest['direction']]
+        return {'price':live,'status':'No setup','reason':'No strategy confirmation; indicators evaluated','diagnostic_evidence':diagnostic['evidence'],'diagnostic_core_score':diagnostic['core_score'],'closest_strategy':closest,'strategy_tests':tests}
     drift=abs(live-p)>i['atr']*.6
     result=[]
     for direction,name in candidates:
@@ -115,7 +122,9 @@ def setup(product,ticker,i,h,cfg,context=None,available=None):
             elif ctx and ctx.get('news') is False:row.update(status='Watchlist',reason='Relevant news conflicts with direction')
             elif sc['core_score']>=cfg['min_score'] and not cfg['kill']:row.update(status='Qualified',reason='Core research rules and estimated risk passed; context coverage shown separately')
             else:row.update(reason='Core research score below qualification threshold')
-        except ValueError as e:row['reason']=str(e);row['status']='Rejected'
+        except ValueError as e:
+            row['reason']=str(e);row['status']='Rejected'
+            if isinstance(e,RiskRejection):row.update(e.diagnostics)
         result.append(row)
     return max(result,key=lambda r:(r['status']=='Qualified',r['status']=='Watchlist',r['core_score'],r['score']))
 
