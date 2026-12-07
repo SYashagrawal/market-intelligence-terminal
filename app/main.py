@@ -104,7 +104,7 @@ async def trade(req:Request):
     d=await req.json();sc=s();x=next((x for x in db().data['signals'] if x['id']==d.get('id')),None);mode=d.get('mode');
     if mode not in ('real','paper') or not x or x['status']!='Qualified' or time.time()>x['expires'] or sc.cfg['kill']:raise HTTPException(400,'Signal no longer eligible')
     p=sc.products.get(x['symbol']);q=sc.tickers.get(x['symbol'],{});entry=num(d.get('entry'));qty=num(d.get('qty'));stop=num(d.get('stop'));target=num(d.get('target'));lev=num(d.get('leverage'))
-    if not p or not sc.fresh(q) or sc.api.market_status=='maintenance' or not all(v is not None and v>0 for v in (entry,qty,stop,target,lev)):raise HTTPException(400,'Fresh quote and valid values required')
+    if not p or sc.eligible(p) or sc.stats['state']!='Complete' or not any(r.get('id')==x['id'] and r['status']=='Qualified' for r in sc.rows) or not sc.fresh(q) or sc.api.market_status=='maintenance' or not all(v is not None and v>0 for v in (entry,qty,stop,target,lev)):raise HTTPException(400,'Fresh quote and valid values required')
     budget,left,reason=sc.limits(mode);cfg={**sc.cfg,'risk':min(left,sc.cfg['risk']),'leverage':min(lev,sc.cfg['leverage'])};
     if reason or any(t['symbol']==x['symbol'] and t['mode']==mode and t['state']=='Open' for t in db().data['trades']):raise HTTPException(400,reason or 'Existing exposure')
     try:
