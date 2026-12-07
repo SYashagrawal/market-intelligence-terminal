@@ -1,6 +1,6 @@
 # Market Intelligence Terminal
 
-**Research release 1.0.0 — Delta Exchange India | Manual execution only**
+**Research release 1.1.0 — Delta Exchange India | Manual execution only**
 
 A single-service FastAPI application with an enterprise-style responsive interface, public India futures discovery, deterministic technical research, a risk engine, signal review, paper and manual real-trade journals, technical backtesting, and optional external data integrations. The project is a functional research release, not a fully validated institutional terminal. Read `LIMITATIONS.md` before using it. No exchange order endpoint exists in this repository.
 
