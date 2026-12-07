@@ -1,12 +1,12 @@
 import asyncio,os,time,hashlib,hmac,xml.etree.ElementTree as ET,email.utils,datetime,re,json
 import httpx
-from .engine import TF,candles,num
+from .engine import TF,candles,num,contiguous
 
 DELTA='https://api.india.delta.exchange/v2'
 class Providers:
     def __init__(self):
-        self.client=None;self.sem=asyncio.Semaphore(5);self.cache={};self.health={};self.blocked=0;self.context_at=0;self.news=[];self.macro={};self.fundamentals={};self.crypto_symbols=set();self.crypto_at=0;self.market_status=None;self.marks={};self.ws_task=None
-    async def start(self):self.client=httpx.AsyncClient(timeout=12,headers={'User-Agent':'MarketIntelligenceTerminal/1.0','Accept':'application/json'},follow_redirects=False)
+        self.client=None;self.sem=asyncio.Semaphore(5);self.cache={};self.history_repair={};self.crypto_names={};self.crypto_names_at=0;self.health={};self.blocked=0;self.context_at=0;self.news=[];self.macro={};self.fundamentals={};self.crypto_symbols=set();self.crypto_at=0;self.market_status=None;self.marks={};self.ws_task=None
+    async def start(self):self.client=httpx.AsyncClient(timeout=12,headers={'User-Agent':'MarketIntelligenceTerminal/1.1','Accept':'application/json'},follow_redirects=False)
     async def close(self):
         if self.ws_task:
             self.ws_task.cancel();await asyncio.gather(self.ws_task,return_exceptions=True)
@@ -29,6 +29,7 @@ class Providers:
             await asyncio.sleep(delay);delay=min(60,delay*2)
     async def get(self,url,params=None,headers=None,kind='Delta'):
         async with self.sem:
+            failure='request failed'
             for attempt in range(3):
                 if kind=='Delta' and self.blocked>time.monotonic():raise RuntimeError('Delta rate limit cooldown')
                 try:
@@ -41,10 +42,11 @@ class Providers:
                     if isinstance(data,dict) and (data.get('success') is False or data.get('status')=='error'):raise RuntimeError('Provider rejected request or entitlement unavailable')
                     self.health[kind]={'state':'Live','at':time.time()};return data
                 except (httpx.HTTPError,ValueError,RuntimeError) as e:
-                    self.health[kind]={'state':'Unavailable','at':time.time(),'detail':type(e).__name__}
+                    failure=str(e) if isinstance(e,RuntimeError) else f'HTTP {e.response.status_code}' if isinstance(e,httpx.HTTPStatusError) else 'network timeout' if isinstance(e,httpx.TimeoutException) else type(e).__name__
+                    self.health[kind]={'state':'Unavailable','at':time.time(),'detail':failure}
                     if isinstance(e,RuntimeError) or isinstance(e,httpx.HTTPStatusError) and e.response.status_code<500:break
                     if attempt<2:await asyncio.sleep(2**attempt)
-            raise RuntimeError(kind+' request failed')
+            raise RuntimeError(kind+': '+failure)
     async def products(self):
         out={};cursor=None;seen=set()
         for _ in range(100):
@@ -61,14 +63,19 @@ class Providers:
         d=await self.get(DELTA+'/tickers',{'contract_types':'futures,perpetual_futures'});return {p['symbol']:p for p in d['result']}
     async def history(self,symbol,tf,count=350,start=None,end=None):
         step=TF[tf]; now=int(time.time());end=now if end is None else int(end);key=(symbol,tf);cached=self.cache.get(key,[]) if start is None else [];begin=int(start) if start is not None else max(end-step*(count+5),cached[-1]['time']-step if cached else 0)
-        if cached and cached[-1]['time']+2*step>now and start is None:return cached[-count:]
+        if cached and cached[-1]['time']+2*step>now and contiguous(cached,step,min(count,210)) and start is None:return cached[-count:]
         rows=list(cached); pos=begin
         while pos<end:
             until=min(end,pos+step*1800);d=await self.get(DELTA+'/history/candles',{'symbol':symbol,'resolution':tf,'start':pos,'end':until});rows.extend(d['result']);pos=until
         rows=candles(rows,step,min(now,end));
+        if start is None and not contiguous(rows,step,min(count,210)) and self.history_repair.get(key)!=now//step:
+            self.history_repair[key]=now//step
+            # One bounded full-window repair per closed-candle period; never invent candles.
+            d=await self.get(DELTA+'/history/candles',{'symbol':symbol,'resolution':tf,'start':max(0,end-step*(count+5)),'end':end});rows=candles(rows+d['result'],step,min(now,end))
         if start is None:
             self.cache[key]=rows[-max(count,350):]
-            if len(self.cache)>1400:self.cache.pop(next(iter(self.cache)))
+            if len(self.cache)>450:
+                old=next(iter(self.cache));self.cache.pop(old);self.history_repair.pop(old,None)
         return rows[-count:] if start is None else rows
     async def account(self):
         key=os.getenv('DELTA_API_KEY');secret=os.getenv('DELTA_API_SECRET')
@@ -109,6 +116,15 @@ class Providers:
                 self.fundamentals={r['symbol'].upper():{k:r.get(k) for k in ('id','name','symbol','market_cap','fully_diluted_valuation','circulating_supply','max_supply','price_change_percentage_24h','last_updated')} for r in d if counts[r['symbol'].upper()]==1}
                 self.crypto_symbols=set(self.fundamentals);self.crypto_at=now
             except Exception:pass
+        async def crypto_directory():
+            if now-self.crypto_names_at<86400:return
+            try:
+                data=await self.get('https://api.coingecko.com/api/v3/coins/list',headers={'x-cg-demo-api-key':os.getenv('COINGECKO_API_KEY')} if os.getenv('COINGECKO_API_KEY') else None,kind='Coin directory')
+                names={}
+                for item in data:
+                    names.setdefault(item['symbol'].upper(),set()).add(re.sub(r'[^a-z0-9]','',item['name'].lower()))
+                self.crypto_names=names;self.crypto_names_at=now
+            except Exception:pass
         async def feeds():
             items=[];successful=0
             for source,url in [('Federal Reserve','https://www.federalreserve.gov/feeds/press_all.xml'),('CoinDesk','https://www.coindesk.com/arc/outboundfeeds/rss/'),('Cointelegraph','https://cointelegraph.com/rss')]:
@@ -126,6 +142,6 @@ class Providers:
                 k=re.sub(r'\W+','',x['headline'].lower());
                 if k not in seen:self.news.append(x);seen.add(k)
             self.health['News']={'state':'Live' if successful else 'Unavailable','at':now,'feeds':successful}
-        await asyncio.gather(td(),cg(),feeds())
+        await asyncio.gather(td(),cg(),feeds(),crypto_directory())
     def context(self,asset,direction):
         desired='Bullish' if direction=='LONG' else 'Bearish';recent=[x for x in self.news if asset in x['assets'] and time.time()-x['time']<21600 and x['sentiment']!='Uncertain'];m=[self.macro.get(k,{}) for k in ('BTC/USD','ETH/USD')];vals=[x['change'] for x in m if 'change' in x and time.time()-x['retrieved']<1800];return {'news': all(x['sentiment']==desired for x in recent) if recent else None,'macro':all(v>0 if direction=='LONG' else v<0 for v in vals) if len(vals)==2 else None}
