@@ -22,7 +22,8 @@ def candles(rows,seconds,now=None):
     return [out[t] for t in sorted(out)]
 
 def contiguous(rows,step,n=210):
-    return len(rows)>=n and all(b['time']-a['time']==step for a,b in zip(rows[-n:],rows[-n+1:]))
+    tail=rows[-n:]
+    return len(tail)>=n and all(b['time']-a['time']==step for a,b in zip(tail,tail[1:]))
 
 def ema(a,n):
     a=np.asarray(a,float); out=np.empty(len(a)); out[0]=a[0]; k=2/(n+1)
@@ -59,17 +60,19 @@ def regime(i):
     if i['adx']<20:return 'Range'
     return 'Weak / mixed'
 
-def strategies(i,h):
-    res=[]; rg=regime(h)
+def strategy_checks(i,h):
+    out=[];rg=regime(h)
     for s in (1,-1):
         bull=s==1; trend=h['trend']==s and h['adx']>=20; momentum=s*i['macd_hist']>0 and s*i['roc']>0; candle=i['bull_candle'] if bull else i['bear_candle']; br=i['break_up'] if bull else i['break_down']; rt=i['retest_up'] if bull else i['retest_down']; sweep=i['sweep_down'] if bull else i['sweep_up']; vol=i['relative_volume']>=1.25; pull=abs(i['price']-i['ema20'])<=i['atr']*1.2; r=i['rsi']; direction='LONG' if bull else 'SHORT'
-        checks=[('Trend continuation',trend and pull and momentum and candle),('Breakout & retest',trend and rt and candle and i['relative_volume']>=1),('Momentum expansion',trend and momentum and vol and (r>55 if bull else r<45)),('Mean reversion',rg=='Range' and (r<35 if bull else r>65) and candle),('Liquidity sweep reversal',sweep and candle and rg in ('Range','Weak / mixed')),('Compression breakout',i['prior_compression'] and br and vol and h['trend'] in (0,s))]
-        for name,ok in checks:
-            if ok:res.append((direction,name))
-    return res
+        rules=[('Trend continuation',{'HTF trend / ADX':trend,'Controlled pullback':pull,'Momentum':momentum,'Directional candle':candle}),('Breakout & retest',{'HTF trend / ADX':trend,'Retest':rt,'Directional candle':candle,'Volume >= 1x':i['relative_volume']>=1}),('Momentum expansion',{'HTF trend / ADX':trend,'Momentum':momentum,'Volume >= 1.25x':vol,'RSI direction':r>55 if bull else r<45}),('Mean reversion',{'Range regime':rg=='Range','RSI extreme':r<35 if bull else r>65,'Directional candle':candle}),('Liquidity sweep reversal',{'Liquidity sweep':sweep,'Directional candle':candle,'Range / mixed regime':rg in ('Range','Weak / mixed')}),('Compression breakout',{'Prior compression':i['prior_compression'],'Breakout':br,'Volume >= 1.25x':vol,'HTF compatible':h['trend'] in (0,s)})]
+        for name,checks in rules:out.append({'direction':direction,'strategy':name,'passed':sum(bool(v) for v in checks.values()),'total':len(checks),'failed':[k for k,v in checks.items() if not v]})
+    return out
+
+def strategies(i,h):
+    return [(r['direction'],r['strategy']) for r in strategy_checks(i,h) if r['passed']==r['total']]
 
 def score(i,h,direction,ticker,context=None):
-    s=1 if direction=='LONG' else -1; context=context or {}; q=ticker.get('quotes') or {}; b=num(q.get('best_bid')); a=num(q.get('best_ask')); f=num(ticker.get('funding_rate')); oi=num(ticker.get('oi')); checks=[('Higher timeframe trend',h['trend']==s,15,'technical'),('Directional momentum',s*i['macd_hist']>0 and s*i['roc']>0,10,'technical'),('Directional trend strength',i['supertrend_direction']==s and i['adx']>=20,10,'technical'),('Price structure',i['higher_structure'] if s==1 else i['lower_structure'],12,'structure'),('Price vs rolling VWAP',s*(i['price']-i['vwap24'])>0,8,'structure'),('Relative volume',i['relative_volume']>=1.15,10,'volume'),('Tight quote spread',bool(a and b and a>=b and (a-b)/((a+b)/2)<.001),5,'volume'),('Funding not crowded',abs(f)<.001 if f is not None and oi is not None else None,5,'volume'),('Relevant news direction',context.get('news'),15,'news'),('Market context alignment',context.get('macro'),10,'macro')]; total=sum(w for _,x,w,_ in checks if x is not None and bool(x)); coverage=sum(w for _,x,w,_ in checks if x is not None); return {'score':total,'coverage':coverage,'evidence':[{'name':n,'state':'Unavailable' if x is None else 'Pass' if x else 'Fail','weight':w,'group':g} for n,x,w,g in checks],'probability':'Not validated'}
+    s=1 if direction=='LONG' else -1; context=context or {}; q=ticker.get('quotes') or {}; b=num(q.get('best_bid')); a=num(q.get('best_ask')); f=num(ticker.get('funding_rate')); oi=num(ticker.get('oi')); checks=[('Higher timeframe trend',h['trend']==s,15,'technical'),('Directional momentum',s*i['macd_hist']>0 and s*i['roc']>0,10,'technical'),('Directional trend strength',i['supertrend_direction']==s and i['adx']>=20,10,'technical'),('Price structure',i['higher_structure'] if s==1 else i['lower_structure'],12,'structure'),('Price vs rolling VWAP',s*(i['price']-i['vwap24'])>0,8,'structure'),('Relative volume',i['relative_volume']>=1.15,10,'volume'),('Tight quote spread',bool(a and b and a>=b and (a-b)/((a+b)/2)<.001),5,'volume'),('Funding not crowded',abs(f)<.001 if f is not None and oi is not None else None,5,'volume'),('Relevant news direction',context.get('news'),15,'news'),('Market context alignment',context.get('macro'),10,'macro')]; total=sum(w for _,x,w,_ in checks if x is not None and bool(x)); coverage=sum(w for _,x,w,_ in checks if x is not None); return {'score':total,'coverage':coverage,'evidence':[{'name':n,'state':'Unavailable' if x is None else 'Pass' if x else 'Fail','weight':w,'group':g} for n,x,w,g in checks],'core_score':round(100*sum(w for n,x,w,g in checks if g in ('technical','structure','volume') and n!='Funding not crowded' and bool(x))/70), 'probability':'Not validated'}
 
 def tickround(p,tick,up):
     a,b=Decimal(str(p)),Decimal(str(tick));return float((a/b).to_integral_value(rounding=ROUND_CEILING if up else ROUND_FLOOR)*b)
@@ -98,18 +101,23 @@ def setup(product,ticker,i,h,cfg,context=None,available=None):
     spread=(ask-bid)/((ask+bid)/2)*10000
     if spread>cfg['max_spread_bps']:raise ValueError('Wide spread')
     if i['abnormal'] or h['abnormal'] or i['atr_pct']>4:raise ValueError('Abnormal volatility')
-    if abs(live-p)>i['atr']*.6:raise ValueError('Price moved away from confirmed close')
     candidates=strategies(i,h)
-    if not candidates:raise ValueError('No strategy confirmation')
+    if not candidates:
+        diagnostic=max((score(i,h,d,ticker,context(d) if callable(context) else context) for d in ('LONG','SHORT')),key=lambda x:x['core_score'])
+        return {'price':live,'status':'No setup','reason':'No strategy confirmation; indicators evaluated','diagnostic_evidence':diagnostic['evidence'],'strategy_tests':strategy_checks(i,h)}
+    drift=abs(live-p)>i['atr']*.6
     result=[]
     for direction,name in candidates:
-        s=1 if direction=='LONG' else -1; entry=ask if s==1 else bid; dist=max(i['atr']*1.5,entry-i['support'] if s==1 else i['resistance']-entry); stop=entry-s*dist; target=entry+s*dist*(cfg['rr']+.65); ctx=context(direction) if callable(context) else context; sc=score(i,h,direction,ticker,ctx); row={'direction':direction,'strategy':name,'price':live,'regime':regime(h),**sc,'status':'Watchlist','reason':'Research score below qualification threshold'}
+        s=1 if direction=='LONG' else -1; entry=ask if s==1 else bid; dist=max(i['atr']*1.5,entry-i['support'] if s==1 else i['resistance']-entry); stop=entry-s*dist; target=entry+s*dist*(cfg['rr']+.65); ctx=context(direction) if callable(context) else context; sc=score(i,h,direction,ticker,ctx); row={'direction':direction,'strategy':name,'price':live,'regime':regime(h),'strategy_tests':strategy_checks(i,h),**sc,'status':'Watchlist','reason':'Research score below qualification threshold'}
         try:
             risk=size_trade(product,entry,stop,target,direction,cfg,spread,available);row.update(risk)
-            if sc['score']>=cfg['min_score'] and sc['coverage']>=80 and not cfg['kill']:row.update(status='Qualified',reason='Rules and estimated risk passed; probability not validated')
+            if drift or abs(entry-p)>i['atr']*.6:row.update(status='Watchlist',reason='Entry outside confirmed price range; wait for a fresh setup')
+            elif ctx and ctx.get('news') is False:row.update(status='Watchlist',reason='Relevant news conflicts with direction')
+            elif sc['core_score']>=cfg['min_score'] and not cfg['kill']:row.update(status='Qualified',reason='Core research rules and estimated risk passed; context coverage shown separately')
+            else:row.update(reason='Core research score below qualification threshold')
         except ValueError as e:row['reason']=str(e);row['status']='Rejected'
         result.append(row)
-    return max(result,key=lambda r:(r['status']=='Qualified',r['score']))
+    return max(result,key=lambda r:(r['status']=='Qualified',r['status']=='Watchlist',r['core_score'],r['score']))
 
 def trade_status(t,price):
     s=1 if t['direction']=='LONG' else -1
