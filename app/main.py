@@ -80,7 +80,7 @@ async def scan():
 @app.post('/api/settings')
 async def settings(req:Request):
     d=await req.json();cfg=dict(s().cfg)
-    ranges={'capital':(1,1e8),'risk':(.01,1e6),'leverage':(1,3),'allocation':(1,1e8),'rr':(1,10),'min_score':(70,100),'min_turnover':(0,1e10),'max_spread_bps':(1,100),'slippage_bps':(0,200),'funding_reserve_bps':(0,500),'fx':(1,1000),'daily_loss':(.01,1e6),'portfolio_risk':(.01,1e6),'max_positions':(1,10),'paper_capital':(1,1e8),'partial_pct':(1,99),'cooldown_losses':(1,20),'news_blackout_minutes':(1,1440)}
+    ranges={'capital':(1,1e8),'risk':(.01,1e6),'max_stop_pct':(.05,20),'leverage':(1,3),'allocation':(1,1e8),'rr':(1,10),'min_score':(70,100),'min_turnover':(0,1e10),'max_spread_bps':(1,100),'slippage_bps':(0,200),'funding_reserve_bps':(0,500),'fx':(1,1000),'daily_loss':(.01,1e6),'portfolio_risk':(.01,1e6),'max_positions':(1,10),'paper_capital':(1,1e8),'partial_pct':(1,99),'cooldown_losses':(1,20),'news_blackout_minutes':(1,1440)}
     for k,v in d.items():
         if k in ('auto','kill','news_blackout'):
             if type(v)!=bool:raise HTTPException(400,'Invalid boolean')
