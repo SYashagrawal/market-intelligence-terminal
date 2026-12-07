@@ -28,6 +28,6 @@ def test_scanner_rejections_and_monitor(tmp_path,monkeypatch):
         async def products(self):return {'BTCUSD':{**product(),'state':'live','trading_status':'operational','contract_type':'perpetual_futures'},'OPT':{**product(),'contract_type':'call_options'}}
         async def tickers(self):return {'BTCUSD':{'symbol':'BTCUSD','timestamp':time.time(),'close':1000,'turnover_usd':1,'quotes':{'best_bid':999.9,'best_ask':1000.1}}}
     async def run():
-        st=Store();sc=Scanner(st,Fake());await sc.scan();assert sc.stats['state']=='Complete';assert sc.stats['discovered']==2;assert sc.stats['eligible']==1;assert sc.stats['rejected']==2
+        st=Store();sc=Scanner(st,Fake());await sc.scan();assert sc.stats['state']=='Complete';assert sc.stats['discovered']==2;assert sc.stats['eligible']==1;assert sc.stats['rejected']==1;assert sc.stats['excluded']==1
         st.data['trades'].append({'id':'test','symbol':'BTCUSD','mode':'paper','state':'Open','direction':'LONG','entry':1020,'stop':1010,'initial_stop':1010,'target':1050,'target1':1030,'qty':1,'remaining':1,'multiplier':.001,'fx':85,'fee':.00059,'slip':.0005,'funding':.0005,'realized':0,'margin':30,'risk':2});await sc.monitor();assert st.data['trades'][0]['state']=='Closed';assert st.data['trades'][0]['realized']<0;st.close()
     asyncio.run(run())
