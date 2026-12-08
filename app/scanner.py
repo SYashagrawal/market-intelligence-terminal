@@ -76,21 +76,24 @@ class Scanner:
                         i,h=indicators(a),indicators(b);completed=True;self.stats['analysed']+=1;asset=p['underlying_asset']['symbol'].upper();row=setup(p,t,i,h,c,lambda d:self.api.context(asset,d),budget,riskleft);row.update(symbol=sym,analysis_state='Analysed',created=time.time(),expires=time.time()+900,alignment={'15m':i['trend'],'1h':h['trend']},indicators=i,derivatives={k:t.get(k) for k in ('oi','funding_rate','mark_price','spot_price','quotes')})
                         if row['status']!='No setup' and (block or c['kill'] or self.api.market_status=='maintenance' or any(t0['state']=='Open' and t0['mode']=='real' and t0['symbol']==sym for t0 in self.store.data['trades'])):row.update(status='Rejected',reason=block or 'Kill switch / existing exposure')
                         if not self.fresh(t):row.update(status='Rejected',reason='Quote expired during scan')
-                        if row['status']=='Qualified':
+                        if row['status'] in ('Qualified','Pending confirmation'):
+                            pending=row['status']=='Pending confirmation'
                             # Recheck executable quote freshness and higher/lower timeframe evidence for candidates only.
                             for tf in ('4h','5m'):
                                 try:
                                     extra=await self.api.history(sym,tf)
                                     if not contiguous(extra,TF[tf]) or time.time()-(extra[-1]['time']+TF[tf])>2*TF[tf]:raise ValueError('missing/stale history')
                                     xi=indicators(extra);row['alignment'][tf]=xi['trend']
-                                    if xi['trend'] and xi['trend']!=(1 if row['direction']=='LONG' else -1):row.update(status='Watchlist',reason=f'{tf} trend conflicts with setup')
+                                    reason=extra_confirmation(xi,row['direction'],tf,row.get('qualification_path','Strict'))
+                                    if reason:row.update(status='Watchlist',reason=reason)
                                 except (RuntimeError,ValueError,KeyError):
                                     row['alignment'][tf]=None;row.update(status='Watchlist',reason=f'{tf} confirmation unavailable')
                             if not self.fresh(t):row.update(status='Rejected',reason='Quote expired during extended confirmation')
+                            if pending and row['status']=='Pending confirmation':row.update(status='Qualified',reason='Conditional ADX: aligned 1h trend, compensating 5m confirmation, 4h compatibility and estimated risk passed')
                         if row['status']=='Qualified':
-                            row['id']=hashlib.sha256(f'v15:{sym}:{row["direction"]}:{row["strategy"]}:{a[-1]["time"]}'.encode()).hexdigest()[:20];old=next((x for x in self.store.data['signals'] if x['id']==row['id']),None)
+                            row['id']=hashlib.sha256(f'v16:{sym}:{row["direction"]}:{row["strategy"]}:{a[-1]["time"]}'.encode()).hexdigest()[:20];old=next((x for x in self.store.data['signals'] if x['id']==row['id']),None)
                             if old:row['created']=old['created'];row['expires']=old['expires'];row['status']=old['status'] if old['status']!='Qualified' else ('Expired' if time.time()>old['expires'] else 'Qualified')
-                            else:self.store.data['signals'].append(row.copy());self.store.data['signals']=self.store.data['signals'][-1000:];self.store.save();await self.notify('signal:'+row['id'],f"MARKET INTELLIGENCE TERMINAL\n{sym} {row['direction']} | {row['strategy']}\nEntry {row['entry']} | Stop {row['stop']} | Target {row['target']}\nCore score {row['core_score']}/100 | Evidence {row['score']}/100 (not probability) | Net R/R 1:{row['rr']:.2f} (flexible)\nTarget method: {row['target_method']}\nStop distance {row['stop_distance_pct']:.3f}% | Target distance {row['target_distance_pct']:.3f}%\nSized margin INR {row['margin']:.2f} | Planned risk INR {row['risk']:.2f} / effective budget {row['effective_risk_budget']:.2f} at {row['leverage']:g}x | Net reward INR {row['reward']:.2f}\nReference full allocation net loss at 1x INR {row['reference_loss_1x']:.2f}\nManual decision only. {os.getenv('APP_BASE_URL','')}")
+                            else:self.store.data['signals'].append(row.copy());self.store.data['signals']=self.store.data['signals'][-1000:];self.store.save();await self.notify('signal:'+row['id'],f"MARKET INTELLIGENCE TERMINAL\n{sym} {row['direction']} | {row['strategy']}\nEntry {row['entry']} | Stop {row['stop']} | Target {row['target']}\nCore score {row['core_score']}/100 | Evidence {row['score']}/100 (not probability) | Net R/R 1:{row['rr']:.2f} (flexible)\nTarget method: {row['target_method']}\nQualification: {row.get('qualification_path','Strict')}\nStop distance {row['stop_distance_pct']:.3f}% | Target distance {row['target_distance_pct']:.3f}%\nSized margin INR {row['margin']:.2f} | Planned risk INR {row['risk']:.2f} / effective budget {row['effective_risk_budget']:.2f} at {row['leverage']:g}x | Net reward INR {row['reward']:.2f}\nReference full allocation net loss at 1x INR {row['reference_loss_1x']:.2f}\nManual decision only. {os.getenv('APP_BASE_URL','')}")
                         return row
                     except (ValueError,RuntimeError,KeyError,ZeroDivisionError,TypeError,IndexError) as e:
                         if not completed:self.stats['data_failed']+=1;self.stats['waiting']+=1
