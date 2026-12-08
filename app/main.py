@@ -24,7 +24,7 @@ async def lifespan(app):
     if not passwordhash and password:passwordhash=make_hash(password)
     if len(appsecret)<32 or not passwordhash:raise RuntimeError('Set APP_SECRET_KEY (32+ characters) and ADMIN_PASSWORD (12+ characters) or ADMIN_PASSWORD_HASH in environment')
     if password and len(password)<12:raise RuntimeError('ADMIN_PASSWORD must contain at least 12 characters')
-    app.state.store=Store();app.state.api=Providers();await app.state.api.start();app.state.scanner=Scanner(app.state.store,app.state.api)
+    app.state.store=Store();app.state.api=Providers(store=app.state.store);await app.state.api.start();app.state.scanner=Scanner(app.state.store,app.state.api)
     if os.getenv('DELTA_WEBSOCKET','true').lower()=='true':app.state.api.ws_task=asyncio.create_task(app.state.api.websocket())
     # Historical persisted signals never restored as new live opportunities.
     for x in app.state.store.data['signals']:
