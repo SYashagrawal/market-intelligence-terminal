@@ -9,6 +9,10 @@ from test_core import product, history
 @pytest.mark.parametrize('gross_rr',[1,1.5,2,3])
 def test_leverage_and_variable_rr(side,sgn,lev,gross_rr):
     cfg={**DEFAULT,'leverage':lev}
+    if gross_rr==1:
+        with pytest.raises(RiskRejection,match='economic floor'):
+            size_trade(product(),1000,1000-sgn*10,1000+sgn*10*gross_rr,side,cfg)
+        return
     r=size_trade(product(),1000,1000-sgn*10,1000+sgn*10*gross_rr,side,cfg)
     assert r['gross_rr']==pytest.approx(gross_rr)
     assert r['leveraged_risk_budget']==10*lev
@@ -23,7 +27,7 @@ def test_cap_cannot_be_bypassed(side,stop,target):
         size_trade(product(),1000,stop,target,side,{**DEFAULT,'max_stop_pct':20})
 
 def test_remaining_absolute_cap_not_scaled():
-    r=size_trade(product(),1000,990,1010,'LONG',DEFAULT,risk_available=7)
+    r=size_trade(product(),1000,990,1015,'LONG',DEFAULT,risk_available=7)
     assert r['effective_risk_budget']==7 and r['risk']<=7
 
 def test_costs_must_be_covered():
@@ -43,7 +47,7 @@ def test_structure_targets_and_projection():
 def test_qualified_below_two_rr(monkeypatch):
     import app.engine as eng
     monkeypatch.setattr(eng,'strategies',lambda i,h:[('LONG','Trend continuation')])
-    i=indicators(history());i.update(price=1000,atr=4,support=994,resistance=1008,abnormal=False,atr_pct=.4)
+    i=indicators(history());i.update(price=1000,atr=4,support=994,resistance=1012,abnormal=False,atr_pct=.4)
     monkeypatch.setattr(eng,'score',lambda *a,**kw:{'score':80,'core_score':90,'coverage':90,'evidence':[]})
     r=setup(product(),{'close':1000,'quotes':{'best_bid':999.9,'best_ask':1000}},i,i,DEFAULT)
     assert r['status']=='Qualified' and 0<r['rr']<2
