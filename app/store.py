@@ -17,4 +17,14 @@ class Store:
         self.save()
     def save(self):
         p=json.dumps(self.data,allow_nan=False);mark='%s' if self.pg else '?';self.conn.execute(f'INSERT INTO terminal_state (id,payload) VALUES (1,{mark}) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload',(p,));self.conn.commit()
+    def load_coin_directory(self):
+        self.conn.execute('CREATE TABLE IF NOT EXISTS coin_directory_cache (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)')
+        self.conn.commit()
+        row=self.conn.execute('SELECT payload FROM coin_directory_cache WHERE id=1').fetchone()
+        return json.loads(row[0]) if row else None
+    def save_coin_directory(self,record):
+        self.conn.execute('CREATE TABLE IF NOT EXISTS coin_directory_cache (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)')
+        mark='%s' if self.pg else '?'
+        self.conn.execute(f'INSERT INTO coin_directory_cache (id,payload) VALUES (1,{mark}) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload',(json.dumps(record,allow_nan=False),))
+        self.conn.commit()
     def close(self):self.conn.close()
