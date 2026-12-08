@@ -80,7 +80,7 @@ async def scan():
 @app.post('/api/settings')
 async def settings(req:Request):
     d=await req.json();cfg=dict(s().cfg)
-    ranges={'capital':(1,1e8),'risk':(.01,1e6),'max_stop_pct':(.05,20),'leverage':(1,3),'allocation':(1,1e8),'rr':(1,10),'min_score':(70,100),'min_turnover':(0,1e10),'max_spread_bps':(1,100),'slippage_bps':(0,200),'funding_reserve_bps':(0,500),'fx':(1,1000),'daily_loss':(.01,1e6),'portfolio_risk':(.01,1e6),'max_positions':(1,10),'paper_capital':(1,1e8),'partial_pct':(1,99),'cooldown_losses':(1,20),'news_blackout_minutes':(1,1440)}
+    ranges={'capital':(1,1e8),'risk':(.01,1e6),'max_stop_pct':(.05,1),'leverage':(1,3),'allocation':(1,1e8),'rr':(1,10),'min_score':(70,100),'min_turnover':(0,1e10),'max_spread_bps':(1,100),'slippage_bps':(0,200),'funding_reserve_bps':(0,500),'fx':(1,1000),'daily_loss':(.01,1e6),'portfolio_risk':(.01,1e6),'max_positions':(1,10),'paper_capital':(1,1e8),'partial_pct':(1,99),'cooldown_losses':(1,20),'news_blackout_minutes':(1,1440)}
     for k,v in d.items():
         if k in ('auto','kill','news_blackout'):
             if type(v)!=bool:raise HTTPException(400,'Invalid boolean')
@@ -93,6 +93,10 @@ async def settings(req:Request):
         else:raise HTTPException(400,'Unknown setting')
         cfg[k]=v
     if cfg['risk']>cfg['capital'] or cfg['portfolio_risk']>cfg['capital']:raise HTTPException(400,'Risk cannot exceed capital')
+    if any(cfg[k]!=s().cfg[k] for k in cfg if k not in ('auto','interval')):
+        for x in db().data['signals']:
+            if x['status']=='Qualified':x['status']='Invalidated'
+        s().rows=[]
     db().data['settings']=cfg;db().save();return {'message':'Settings saved'}
 @app.get('/api/coin/{symbol}')
 async def coin(symbol:str,tf:str='15m'):
@@ -105,10 +109,10 @@ async def trade(req:Request):
     if mode not in ('real','paper') or not x or x['status']!='Qualified' or time.time()>x['expires'] or sc.cfg['kill']:raise HTTPException(400,'Signal no longer eligible')
     p=sc.products.get(x['symbol']);q=sc.tickers.get(x['symbol'],{});entry=num(d.get('entry'));qty=num(d.get('qty'));stop=num(d.get('stop'));target=num(d.get('target'));lev=num(d.get('leverage'))
     if not p or sc.eligible(p) or sc.stats['state']!='Complete' or not any(r.get('id')==x['id'] and r['status']=='Qualified' for r in sc.rows) or not sc.fresh(q) or sc.api.market_status=='maintenance' or not all(v is not None and v>0 for v in (entry,qty,stop,target,lev)):raise HTTPException(400,'Fresh quote and valid values required')
-    budget,left,reason=sc.limits(mode);cfg={**sc.cfg,'risk':min(left,sc.cfg['risk']),'leverage':min(lev,sc.cfg['leverage'])};
+    budget,left,reason=sc.limits(mode);cfg={**sc.cfg,'capital':sc.cfg['paper_capital'] if mode=='paper' else sc.cfg['capital'],'leverage':min(lev,sc.cfg['leverage'])};
     if reason or any(t['symbol']==x['symbol'] and t['mode']==mode and t['state']=='Open' for t in db().data['trades']):raise HTTPException(400,reason or 'Existing exposure')
     try:
-        book=q.get('quotes') or {};ask=float(book['best_ask']);bid=float(book['best_bid']);r=size_trade(p,entry,stop,target,x['direction'],cfg,(ask-bid)/((ask+bid)/2)*10000,budget);step=spec(p)['step']
+        book=q.get('quotes') or {};ask=float(book['best_ask']);bid=float(book['best_bid']);r=size_trade(p,entry,stop,target,x['direction'],cfg,(ask-bid)/((ask+bid)/2)*10000,budget,left);step=spec(p)['step']
         if qty>r['qty'] or qty<spec(p)['minimum'] or qty%step or lev>r['leverage']+1e-8:raise ValueError('Quantity or leverage exceeds risk constraints')
         for k in ('risk','reward','margin','fee_estimate','slippage_estimate','funding_estimate'):r[k]*=qty/r['qty']
     except (ValueError,KeyError,ZeroDivisionError) as e:raise HTTPException(400,str(e))
