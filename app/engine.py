@@ -3,6 +3,8 @@ import math,time,hashlib
 from decimal import Decimal, ROUND_FLOOR, ROUND_CEILING
 import numpy as np
 
+MIN_NET_RR=0.75  # Research assumption; not a validated edge.
+
 TF={'1m':60,'3m':180,'5m':300,'15m':900,'30m':1800,'1h':3600,'4h':14400,'1d':86400}
 DEFAULT={'capital':1000.,'risk':10.,'max_stop_pct':1.0,'leverage':3.,'allocation':1000.,'rr':2.,'min_score':80,'min_turnover':100000.,'max_spread_bps':20.,'slippage_bps':5.,'funding_reserve_bps':5.,'fx':85.,'daily_loss':30.,'portfolio_risk':30.,'max_positions':2,'interval':300,'auto':False,'kill':False,'news_blackout':True,'paper_capital':1000.,'partial_pct':50.,'cooldown_losses':3,'news_blackout_minutes':60}
 
@@ -164,12 +166,13 @@ def size_trade(product,entry,stop,target,direction,cfg,spread_bps=0,available=No
     diagnostic={'diagnostic_rr':rr,'gross_rr':abs(target-entry)/abs(entry-stop),'base_risk_budget':base,'leveraged_risk_budget':effective,'effective_risk_budget':permitted,'diagnostic_stop_distance_pct':stop_pct,'stop_distance_pct':stop_pct,'target_distance_pct':target_pct,'max_stop_pct':cap,'reference_margin':allocation,'reference_leverage':lev,'reference_net_loss':risk/unit_notional*reference_notional,'reference_net_reward':reward/unit_notional*reference_notional,'reference_loss_1x':risk/unit_notional*allocation}
     if stop_pct>cap+1e-9:raise RiskRejection(f'Structural stop exceeds maximum distance ({cap:g}%)',diagnostic)
     if reward<=0:raise RiskRejection('Target does not cover estimated costs',diagnostic)
+    if rr+1e-9<MIN_NET_RR:raise RiskRejection(f'Net reward below economic floor ({MIN_NET_RR:g}R)',diagnostic)
     if abs(entry-stop)/entry >= .7*(1/lev-x['mm']):raise ValueError('Stop too close to estimated liquidation boundary')
     budget=min(cfg['capital'],cfg['allocation'],available if available is not None else cfg['capital']); q=math.floor(min(permitted/risk,budget/margin,x['limit'])/x['step'])*x['step']
     if q<x['minimum'] or q<1:raise RiskRejection('Minimum contract exceeds risk or margin budget',diagnostic)
     return {**diagnostic,'entry':entry,'stop':stop,'target':target,'target1':min(target,tickround(entry+abs(entry-stop),tick,False)) if s==1 else max(target,tickround(entry-abs(entry-stop),tick,True)),'target2':target,'qty':q,'risk':risk*q,'reward':reward*q,'rr':rr,'margin':margin*q,'leverage':lev,'multiplier':m,'fx':fx,'fee':fee,'slip':slip,'funding':funding,'fee_estimate':(entry+target)*q*m*fx*fee,'slippage_estimate':(entry+target)*q*m*fx*slip,'funding_estimate':entry*q*m*fx*funding}
 
-def setup(product,ticker,i,h,cfg,context=None,available=None,risk_available=None):
+def setup(product,ticker,i,h,cfg,context=None,available=None,risk_available=None,return_all=False):
     p=i['price']; q=ticker.get('quotes') or {}; bid=num(q.get('best_bid')); ask=num(q.get('best_ask')); live=num(ticker.get('close')); 
     if not bid or not ask or not live or ask<bid:raise ValueError('Missing executable quotes')
     spread=(ask-bid)/((ask+bid)/2)*10000
@@ -181,7 +184,8 @@ def setup(product,ticker,i,h,cfg,context=None,available=None,risk_available=None
         scored={d:score(i,h,d,ticker,context(d) if callable(context) else context) for d in ('LONG','SHORT')}
         closest=max(tests,key=lambda x:(x['passed']/x['total'],scored[x['direction']]['core_score']))
         diagnostic=scored[closest['direction']]
-        return {'price':live,'status':'No setup','reason':'No strategy confirmation; indicators evaluated','diagnostic_evidence':diagnostic['evidence'],'diagnostic_core_score':diagnostic['core_score'],'closest_strategy':closest,'strategy_tests':tests}
+        row={'price':live,'status':'No setup','reason':'No strategy confirmation; indicators evaluated','diagnostic_evidence':diagnostic['evidence'],'diagnostic_core_score':diagnostic['core_score'],'closest_strategy':closest,'strategy_tests':tests}
+        return [row] if return_all else row
     drift=abs(live-p)>i['atr']*.6
     result=[]
     for direction,name in candidates:
@@ -198,7 +202,8 @@ def setup(product,ticker,i,h,cfg,context=None,available=None,risk_available=None
             row['reason']=str(e);row['status']='Rejected'
             if isinstance(e,RiskRejection):row.update(e.diagnostics)
         result.append(row)
-    return max(result,key=lambda r:(r['status']=='Qualified',r['status']=='Pending confirmation',r['status']=='Watchlist',r.get('qualification_path')=='Strict',r['core_score'],r['score']))
+    ranked=sorted(result,key=lambda r:(r['status']=='Qualified',r['status']=='Pending confirmation',r['status']=='Watchlist',r.get('qualification_path')=='Strict',r['core_score'],r['score']),reverse=True)
+    return ranked if return_all else ranked[0]
 
 def trade_status(t,price):
     s=1 if t['direction']=='LONG' else -1
@@ -207,3 +212,30 @@ def trade_status(t,price):
     if s*(price-t['target1'])>=0 and not t.get('partial_done'):return 'PARTIAL EXIT CONSIDERATION'
     if s*(price-t['entry'])>=abs(t['entry']-t['initial_stop'])*.75:return 'MOVE STOP TO BREAKEVEN CONSIDERATION'
     return 'HOLD'
+
+
+def exit_advice(direction, five, prior_five, fifteen):
+    """Closed-candle, two-bar confirmation. Advisory only; not validated for profitability."""
+    side=1 if direction=='LONG' else -1
+    def opposite(x):
+        return side*x['macd_hist']<0 and side*x['roc']<0 and side*(x['price']-x['ema20'])<0
+    if any(x['abnormal'] for x in (five,fifteen)):
+        return 'CAUTION: VOLATILITY','Abnormal 5m/15m closed candle; review protective orders'
+    if opposite(five) and opposite(prior_five):
+        if fifteen['trend']==-side or (opposite(fifteen) and fifteen['supertrend_direction']==-side):
+            return 'EXIT CONSIDERATION','Two closed 5m momentum reversals plus opposing 15m confirmation'
+        return 'MOMENTUM WEAKENING','Two closed 5m candles show adverse momentum and EMA20 position'
+    return 'NO TECHNICAL EXIT WARNING','No confirmed adverse two-candle pattern; not a guarantee to hold'
+
+
+def paper_bar_event(t, bars):
+    """Conservative trade-price proxy, not an executable quote/fill record."""
+    side=1 if t['direction']=='LONG' else -1
+    for b in bars:
+        stop=t['stop'];target=t['target']
+        hs=b['low']<=stop if side==1 else b['high']>=stop
+        ht=b['high']>=target if side==1 else b['low']<=target
+        if hs or ht:
+            price=(min(stop,b['open']) if side==1 else max(stop,b['open'])) if hs else target
+            return price,b['time']+60,'Recovered 1m stop proxy (stop-first)' if hs else 'Recovered 1m target proxy'
+    return None
