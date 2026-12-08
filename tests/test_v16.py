@@ -10,7 +10,7 @@ from test_v11 import live_product
 
 def fixture(side=1,adx=18):
     i=indicators(history())
-    i.update(price=1000.,atr=4.,atr_pct=.4,ema20=1000.,support=994.,resistance=1006.,
+    i.update(price=1000.,atr=4.,atr_pct=.4,ema20=1000.,support=994. if side==1 else 988.,resistance=1012. if side==1 else 1006.,
              trend=side,adx=26.,supertrend_direction=side,macd_hist=side,roc=side*.01,
              bull_candle=side==1,bear_candle=side==-1,higher_structure=side==1,lower_structure=side==-1,
              relative_volume=1.4,rsi=60 if side==1 else 40,vwap24=1000-side*2,abnormal=False,
