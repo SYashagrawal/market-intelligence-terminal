@@ -8,8 +8,11 @@ def run_backtest(rows,product,cfg,tf='15m',strategy='All',direction='Both',warmu
     for k in range(warmup,len(rows)):
         bar=rows[k];hist=rows[max(0,k-350):k];i=indicators(hist)
         if pending and not pos:
-            d,name,dist=pending;s=1 if d=='LONG' else -1;e=bar['open'];
-            try:pos={**size_trade(product,e,e-s*dist,e+s*dist*(cfg['rr']+.65),d,cfg,available=equity),'direction':d,'strategy':name,'at':bar['time']}
+            d,name,stop,signal_i=pending;s=1 if d=='LONG' else -1;e=bar['open'];
+            try:
+                if abs(e-signal_i['price'])>signal_i['atr']*.6:raise ValueError('Entry drift')
+                target,source=select_target(product,e,d,signal_i,name)
+                pos={**size_trade(product,e,stop,target,d,{**cfg,'capital':equity},available=equity,risk_available=min(cfg['portfolio_risk'],cfg['daily_loss'])),'direction':d,'strategy':name,'at':bar['time'],'target_method':source}
             except ValueError:pass
             pending=None
         if pos:
@@ -22,11 +25,11 @@ def run_backtest(rows,product,cfg,tf='15m',strategy='All',direction='Both',warmu
             for d,name in options:
                 if strategy not in ('All',name) or direction not in ('Both',d):continue
                 if i['abnormal']:continue
-                dist=max(i['atr']*1.5,i['price']-i['support'] if d=='LONG' else i['resistance']-i['price']);pending=(d,name,dist);break
+                dist=max(i['atr']*1.5,i['price']-i['support'] if d=='LONG' else i['resistance']-i['price']);pending=(d,name,i['price']-(1 if d=='LONG' else -1)*dist,i);break
     wins=[t['net'] for t in trades if t['net']>0];losses=[t['net'] for t in trades if t['net']<0];n=len(trades); streak=worst=0
     for t in trades:streak=streak+1 if t['net']<0 else 0;worst=max(worst,streak)
     groups={}
     for t in trades:
         for key in (t['strategy'],t['direction']):
             g=groups.setdefault(key,{'trades':0,'net':0});g['trades']+=1;g['net']+=t['net']
-    return {'trades':trades,'curve':curve,'metrics':{'trades':n,'win_rate':len(wins)/n*100 if n else None,'net_pnl':equity-cfg['capital'],'gross_pnl':sum(t['gross'] for t in trades),'costs':fees,'max_drawdown_pct':max(p['drawdown'] for p in curve)*100,'expectancy':(equity-cfg['capital'])/n if n else None,'profit_factor':sum(wins)/-sum(losses) if losses else None,'avg_win':sum(wins)/len(wins) if wins else None,'avg_loss':sum(losses)/len(losses) if losses else None,'consecutive_losses':worst},'groups':groups,'coverage':'Technical-only single-timeframe strategy replay; no historical news, order book, score qualification, walk-forward, or funding history. Current contract specifications and constant cost estimates used. Not a live strategy validation.'}
+    return {'trades':trades,'curve':curve,'metrics':{'trades':n,'win_rate':len(wins)/n*100 if n else None,'net_pnl':equity-cfg['capital'],'gross_pnl':sum(t['gross'] for t in trades),'costs':fees,'max_drawdown_pct':max(p['drawdown'] for p in curve)*100,'expectancy':(equity-cfg['capital'])/n if n else None,'profit_factor':sum(wins)/-sum(losses) if losses else None,'avg_win':sum(wins)/len(wins) if wins else None,'avg_loss':sum(losses)/len(losses) if losses else None,'consecutive_losses':worst},'groups':groups,'coverage':'Technical-only single-timeframe strategy replay; no historical news, order book, score qualification, walk-forward, intraday portfolio/daily loss simulation, or funding history. Current contract specifications and constant cost estimates used. Not a live strategy validation.'}
