@@ -44,9 +44,9 @@ def test_counting_and_real_data_failure(tmp_path,monkeypatch):
 def test_drift_never_qualified(monkeypatch):
     import app.engine as eng
     monkeypatch.setattr(eng,'strategies',lambda i,h:[('LONG','Trend continuation')])
-    i=indicators(history());i.update(price=1000,atr=2,support=990,abnormal=False,atr_pct=.2)
+    i=indicators(history());i.update(price=1000,atr=2,support=1005,resistance=1040,abnormal=False,atr_pct=.2)
     t={'close':1010,'quotes':{'best_bid':1009.9,'best_ask':1010.1}}
-    r=setup(product(),t,i,i,DEFAULT);assert r['status']!='Qualified';assert 'outside confirmed' in r['reason']
+    r=setup(product(),t,i,i,{**DEFAULT,'max_stop_pct':5});assert r['status']!='Qualified';assert 'outside confirmed' in r['reason']
 
 def test_bounded_history_gap_repair():
     async def run():
