@@ -138,7 +138,14 @@ async def backtest(req:Request):
     if getattr(sc,'backtesting',False):raise HTTPException(409,'Backtest running')
     sc.backtesting=True
     try:
-        end=int(time.time());r=await api().history(sym,tf,start=end-int(days*86400)-TF[tf]*220,end=end);result=await asyncio.to_thread(run_backtest,r,sc.products[sym],dict(sc.cfg),tf,d.get('strategy','All'),d.get('direction','Both'),220);result.update(id=uuid.uuid4().hex,symbol=sym,tf=tf,days=days,at=time.time());db().data['backtests']=(db().data['backtests']+[result])[-5:];db().save();return result
+        mode=d.get('qualification','Strict + conditional')
+        if mode not in ('Strict only','Strict + conditional'):raise ValueError('Invalid qualification mode')
+        end=int(time.time());start=end-int(days*86400)-TF[tf]*220
+        r=await api().history(sym,tf,start=start,end=end);extra=None
+        if tf=='15m':
+            # Fetch enough pre-window history to warm each independent timeframe.
+            keys=('1h','4h','5m');series=await asyncio.gather(*(api().history(sym,k,start=start-350*TF[k],end=end) for k in keys));extra=dict(zip(keys,series))
+        result=await asyncio.to_thread(run_backtest,r,sc.products[sym],dict(sc.cfg),tf,d.get('strategy','All'),d.get('direction','Both'),220,extra,mode=='Strict + conditional');result.update(id=uuid.uuid4().hex,symbol=sym,tf=tf,days=days,at=time.time());db().data['backtests']=(db().data['backtests']+[result])[-5:];db().save();return result
     except (ValueError,RuntimeError) as e:raise HTTPException(400,str(e))
     finally:sc.backtesting=False
 @app.post('/api/telegram/test')
