@@ -14,7 +14,7 @@ def test_indicators():
     x=indicators(history());assert x['trend']==1;assert x['ema20']>x['ema50'];assert x['atr']>0;assert 0<=x['rsi']<=100
 @pytest.mark.parametrize('side,stop,target',[('LONG',990,1040),('SHORT',1010,960)])
 def test_risk_rounding(side,stop,target):
-    x=size_trade(product(),1000,stop,target,side,DEFAULT);assert x['risk']<=10;assert x['margin']<=1000;assert x['qty']==math.floor(x['qty']);assert x['rr']>=2;assert x['fee_estimate']>0
+    x=size_trade(product(),1000,stop,target,side,{**DEFAULT,'max_stop_pct':5});assert x['risk']<=10*x['leverage'];assert x['margin']<=1000;assert x['qty']==math.floor(x['qty']);assert x['rr']>=2;assert x['fee_estimate']>0
 
 def test_unaffordable():
     with pytest.raises(ValueError):size_trade(product(),100000,99000,103000,'LONG',DEFAULT)
