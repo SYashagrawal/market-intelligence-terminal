@@ -12,7 +12,7 @@ class Scanner:
         for t in sorted(closed,key=lambda t:-t.get('exit_at',0)):
             if t.get('realized',0)<0:losses+=1
             else:break
-        budget=(c['capital'] if mode=='real' else c['paper_capital']+sum(t.get('realized',0) for t in tr))-sum(t['margin']*t['remaining']/t['qty'] for t in active);risk_left=c['portfolio_risk']-sum(t['risk']*t['remaining']/t['qty'] for t in active)
+        budget=(c['capital'] if mode=='real' else c['paper_capital']+sum(t.get('realized',0) for t in tr))-sum(t['margin']*t['remaining']/t['qty'] for t in active);reserved=sum(t['risk']*t['remaining']/t['qty'] for t in active);risk_left=max(0.,min(c['portfolio_risk'],c['daily_loss']+min(0.,daily))-reserved)
         reason='Daily loss limit' if daily<=-c['daily_loss'] else 'Maximum open positions' if len(active)>=c['max_positions'] else 'Portfolio risk exhausted' if risk_left<=0 else 'Consecutive-loss cooldown' if losses>=c['cooldown_losses'] and closed and time.time()-max(t.get('exit_at',0) for t in closed)<3600 else ''
         return budget,risk_left,reason
     async def notify(self,key,message):
@@ -63,7 +63,7 @@ class Scanner:
                         self.stats['excluded']+=int(excluded)
                         self.rows.append({'symbol':sym,'status':'Excluded' if excluded else 'Rejected','reason':reason,'price':num(t.get('close')),'analysis_state':'Not attempted'})
                     else:queue.append((sym,p,t,turn))
-                queue.sort(key=lambda x:-x[3]);self.stats.update(state='Analysing',liquid=len(queue));budget,riskleft,block=self.limits();c['risk']=min(c['risk'],max(riskleft,0));
+                queue.sort(key=lambda x:-x[3]);self.stats.update(state='Analysing',liquid=len(queue));budget,riskleft,block=self.limits();
                 if c['news_blackout'] and any(n['severity']=='High' and n['source']=='Federal Reserve' and time.time()-n['time']<c['news_blackout_minutes']*60 for n in self.api.news):block='Recent high-impact Fed release'
                 async def analyse(sym,p,t,_):
                     completed=False
@@ -73,7 +73,7 @@ class Scanner:
                         a,b=await asyncio.gather(self.api.history(sym,'15m'),self.api.history(sym,'1h'))
                         if not contiguous(a,900) or not contiguous(b,3600):raise ValueError('Insufficient contiguous candle history')
                         if time.time()-(a[-1]['time']+900)>1800 or time.time()-(b[-1]['time']+3600)>7200:raise ValueError('Stale closed candle history')
-                        i,h=indicators(a),indicators(b);completed=True;self.stats['analysed']+=1;asset=p['underlying_asset']['symbol'].upper();row=setup(p,t,i,h,c,lambda d:self.api.context(asset,d),budget);row.update(symbol=sym,analysis_state='Analysed',created=time.time(),expires=time.time()+900,alignment={'15m':i['trend'],'1h':h['trend']},indicators=i,derivatives={k:t.get(k) for k in ('oi','funding_rate','mark_price','spot_price','quotes')})
+                        i,h=indicators(a),indicators(b);completed=True;self.stats['analysed']+=1;asset=p['underlying_asset']['symbol'].upper();row=setup(p,t,i,h,c,lambda d:self.api.context(asset,d),budget,riskleft);row.update(symbol=sym,analysis_state='Analysed',created=time.time(),expires=time.time()+900,alignment={'15m':i['trend'],'1h':h['trend']},indicators=i,derivatives={k:t.get(k) for k in ('oi','funding_rate','mark_price','spot_price','quotes')})
                         if row['status']!='No setup' and (block or c['kill'] or self.api.market_status=='maintenance' or any(t0['state']=='Open' and t0['mode']=='real' and t0['symbol']==sym for t0 in self.store.data['trades'])):row.update(status='Rejected',reason=block or 'Kill switch / existing exposure')
                         if not self.fresh(t):row.update(status='Rejected',reason='Quote expired during scan')
                         if row['status']=='Qualified':
@@ -88,9 +88,9 @@ class Scanner:
                                     row['alignment'][tf]=None;row.update(status='Watchlist',reason=f'{tf} confirmation unavailable')
                             if not self.fresh(t):row.update(status='Rejected',reason='Quote expired during extended confirmation')
                         if row['status']=='Qualified':
-                            row['id']=hashlib.sha256(f'{sym}:{row["direction"]}:{row["strategy"]}:{a[-1]["time"]}'.encode()).hexdigest()[:20];old=next((x for x in self.store.data['signals'] if x['id']==row['id']),None)
+                            row['id']=hashlib.sha256(f'v15:{sym}:{row["direction"]}:{row["strategy"]}:{a[-1]["time"]}'.encode()).hexdigest()[:20];old=next((x for x in self.store.data['signals'] if x['id']==row['id']),None)
                             if old:row['created']=old['created'];row['expires']=old['expires'];row['status']=old['status'] if old['status']!='Qualified' else ('Expired' if time.time()>old['expires'] else 'Qualified')
-                            else:self.store.data['signals'].append(row.copy());self.store.data['signals']=self.store.data['signals'][-1000:];self.store.save();await self.notify('signal:'+row['id'],f"MARKET INTELLIGENCE TERMINAL\n{sym} {row['direction']} | {row['strategy']}\nEntry {row['entry']} | Stop {row['stop']} | Target {row['target']}\nCore score {row['core_score']}/100 | Evidence {row['score']}/100 (not probability) | Net R/R {row['rr']:.2f}\nStop distance {row['stop_distance_pct']:.3f}% | Target distance {row['target_distance_pct']:.3f}%\nSized margin INR {row['margin']:.2f} | Planned risk INR {row['risk']:.2f} | Net reward INR {row['reward']:.2f}\nReference full allocation net loss at 1x INR {row['reference_loss_1x']:.2f}\nManual decision only. {os.getenv('APP_BASE_URL','')}")
+                            else:self.store.data['signals'].append(row.copy());self.store.data['signals']=self.store.data['signals'][-1000:];self.store.save();await self.notify('signal:'+row['id'],f"MARKET INTELLIGENCE TERMINAL\n{sym} {row['direction']} | {row['strategy']}\nEntry {row['entry']} | Stop {row['stop']} | Target {row['target']}\nCore score {row['core_score']}/100 | Evidence {row['score']}/100 (not probability) | Net R/R 1:{row['rr']:.2f} (flexible)\nTarget method: {row['target_method']}\nStop distance {row['stop_distance_pct']:.3f}% | Target distance {row['target_distance_pct']:.3f}%\nSized margin INR {row['margin']:.2f} | Planned risk INR {row['risk']:.2f} / effective budget {row['effective_risk_budget']:.2f} at {row['leverage']:g}x | Net reward INR {row['reward']:.2f}\nReference full allocation net loss at 1x INR {row['reference_loss_1x']:.2f}\nManual decision only. {os.getenv('APP_BASE_URL','')}")
                         return row
                     except (ValueError,RuntimeError,KeyError,ZeroDivisionError,TypeError,IndexError) as e:
                         if not completed:self.stats['data_failed']+=1;self.stats['waiting']+=1
