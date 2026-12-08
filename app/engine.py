@@ -4,7 +4,7 @@ from decimal import Decimal, ROUND_FLOOR, ROUND_CEILING
 import numpy as np
 
 TF={'1m':60,'3m':180,'5m':300,'15m':900,'30m':1800,'1h':3600,'4h':14400,'1d':86400}
-DEFAULT={'capital':1000.,'risk':10.,'max_stop_pct':0.5,'leverage':3.,'allocation':1000.,'rr':2.,'min_score':80,'min_turnover':100000.,'max_spread_bps':20.,'slippage_bps':5.,'funding_reserve_bps':5.,'fx':85.,'daily_loss':30.,'portfolio_risk':20.,'max_positions':2,'interval':300,'auto':False,'kill':False,'news_blackout':True,'paper_capital':1000.,'partial_pct':50.,'cooldown_losses':3,'news_blackout_minutes':60}
+DEFAULT={'capital':1000.,'risk':10.,'max_stop_pct':1.0,'leverage':3.,'allocation':1000.,'rr':2.,'min_score':80,'min_turnover':100000.,'max_spread_bps':20.,'slippage_bps':5.,'funding_reserve_bps':5.,'fx':85.,'daily_loss':30.,'portfolio_risk':30.,'max_positions':2,'interval':300,'auto':False,'kill':False,'news_blackout':True,'paper_capital':1000.,'partial_pct':50.,'cooldown_losses':3,'news_blackout_minutes':60}
 
 def num(x,default=None):
     try:
@@ -89,23 +89,59 @@ class RiskRejection(ValueError):
     def __init__(self,message,diagnostics):
         super().__init__(message);self.diagnostics=diagnostics
 
-def size_trade(product,entry,stop,target,direction,cfg,spread_bps=0,available=None):
+def net_rr_target(product, entry, stop, direction, cfg, spread_bps=0):
+    """Minimum tick-aligned target for configured estimated net R/R.
+
+    This is an R-multiple projection, not a forecast or resistance/support level.
+    Use the same rounded entry/stop and estimated costs as size_trade.
+    """
+    x=spec(product); tick=x['tick']; s=1 if direction=='LONG' else -1
+    entry=tickround(entry,tick,s==1); stop=tickround(stop,tick,s==-1)
+    if min(entry,stop)<=0 or s*(entry-stop)<=0:raise ValueError('Invalid stop geometry')
+    c=x['fee']+(cfg['slippage_bps']+spread_bps/2)/10000
+    f=cfg['funding_reserve_bps']/10000
+    if not 0<=c<1 or not 0<=f<1:raise ValueError('Invalid cost assumptions')
+    loss=s*(entry-stop)+(entry+stop)*c+entry*f
+    rr=cfg['rr']
+    raw=((1+c+f)*entry+rr*loss)/(1-c) if s==1 else ((1-c-f)*entry-rr*loss)/(1+c)
+    target=tickround(raw,tick,s==1)
+    if target<=0 or s*(target-entry)<=0:raise ValueError('No positive target can meet estimated net risk/reward')
+    return target
+
+def base_risk_budget(cfg):
+    """Unleveraged budget, capped at 1% of intended margin."""
+    return max(0., min(cfg['risk'], min(cfg['capital'],cfg['allocation'])*.01))
+
+def select_target(product,entry,direction,i,strategy):
+    """Nearest opposing confirmed range boundary; ATR projection if price has broken it.
+    No fixed R multiple. Projection is not a forecast. Do not jump a nearby barrier.
+    """
+    s=1 if direction=='LONG' else -1; tick=spec(product)['tick']
+    boundary=i['resistance'] if s==1 else i['support']
+    if s*(boundary-entry)>0:
+        raw=boundary-s*tick; source='Opposing range boundary (one tick buffer)'
+    else:
+        multiple={'Momentum expansion':2.,'Compression breakout':2.,'Breakout & retest':1.75}.get(strategy,1.5)
+        raw=entry+s*i['atr']*multiple; source=f'ATR projection ({multiple:g}x)'
+    return tickround(raw,tick,s==-1),source
+
+def size_trade(product,entry,stop,target,direction,cfg,spread_bps=0,available=None,risk_available=None):
     x=spec(product); m,tick,fee=x['multiplier'],x['tick'],x['fee']; fx=cfg['fx']; s=1 if direction=='LONG' else -1; lev=min(cfg['leverage'],1/x['im']); entry=tickround(entry,tick,s==1); stop=tickround(stop,tick,s==-1); target=tickround(target,tick,s==-1)
     if min(entry,stop,target)<=0 or s*(entry-stop)<=0 or s*(target-entry)<=0:raise ValueError('Invalid stop/target geometry')
     slip=(cfg['slippage_bps']+spread_bps/2)/10000; funding=cfg['funding_reserve_bps']/10000; _,loss,_=pnl(entry,stop,1,direction,m,fx,fee,slip,funding); _,reward,_=pnl(entry,target,1,direction,m,fx,fee,slip,funding); risk=-loss; rr=reward/risk; margin=entry*m*fx/lev+entry*m*fx*(fee+slip+funding)
     stop_pct=abs(entry-stop)/entry*100; target_pct=abs(target-entry)/entry*100
-    cap=cfg.get('max_stop_pct',DEFAULT['max_stop_pct']); allocation=min(cfg['capital'],cfg['allocation'])
+    cap=min(1.,cfg.get('max_stop_pct',DEFAULT['max_stop_pct'])); allocation=min(cfg['capital'],cfg['allocation']); base=base_risk_budget(cfg); effective=base*lev; permitted=min(effective,max(0.,risk_available)) if risk_available is not None else effective
     # Continuous hypothetical notional, not a contract-rounded order or available balance.
     reference_notional=allocation*lev; unit_notional=entry*m*fx
-    diagnostic={'diagnostic_rr':rr,'required_rr':cfg['rr'],'diagnostic_stop_distance_pct':stop_pct,'stop_distance_pct':stop_pct,'target_distance_pct':target_pct,'max_stop_pct':cap,'reference_margin':allocation,'reference_leverage':lev,'reference_net_loss':risk/unit_notional*reference_notional,'reference_net_reward':reward/unit_notional*reference_notional,'reference_loss_1x':risk/unit_notional*allocation}
+    diagnostic={'diagnostic_rr':rr,'gross_rr':abs(target-entry)/abs(entry-stop),'base_risk_budget':base,'leveraged_risk_budget':effective,'effective_risk_budget':permitted,'diagnostic_stop_distance_pct':stop_pct,'stop_distance_pct':stop_pct,'target_distance_pct':target_pct,'max_stop_pct':cap,'reference_margin':allocation,'reference_leverage':lev,'reference_net_loss':risk/unit_notional*reference_notional,'reference_net_reward':reward/unit_notional*reference_notional,'reference_loss_1x':risk/unit_notional*allocation}
     if stop_pct>cap+1e-9:raise RiskRejection(f'Structural stop exceeds maximum distance ({cap:g}%)',diagnostic)
-    if rr+1e-9<cfg['rr']:raise RiskRejection('Net risk/reward below threshold',diagnostic)
+    if reward<=0:raise RiskRejection('Target does not cover estimated costs',diagnostic)
     if abs(entry-stop)/entry >= .7*(1/lev-x['mm']):raise ValueError('Stop too close to estimated liquidation boundary')
-    budget=min(cfg['capital'],cfg['allocation'],available if available is not None else cfg['capital']); q=math.floor(min(cfg['risk']/risk,budget/margin,x['limit'])/x['step'])*x['step']
+    budget=min(cfg['capital'],cfg['allocation'],available if available is not None else cfg['capital']); q=math.floor(min(permitted/risk,budget/margin,x['limit'])/x['step'])*x['step']
     if q<x['minimum'] or q<1:raise RiskRejection('Minimum contract exceeds risk or margin budget',diagnostic)
-    return {**diagnostic,'entry':entry,'stop':stop,'target':target,'target1':tickround(entry+s*abs(entry-stop),tick,s==-1),'target2':target,'qty':q,'risk':risk*q,'reward':reward*q,'rr':rr,'margin':margin*q,'leverage':lev,'multiplier':m,'fx':fx,'fee':fee,'slip':slip,'funding':funding,'fee_estimate':(entry+target)*q*m*fx*fee,'slippage_estimate':(entry+target)*q*m*fx*slip,'funding_estimate':entry*q*m*fx*funding}
+    return {**diagnostic,'entry':entry,'stop':stop,'target':target,'target1':min(target,tickround(entry+abs(entry-stop),tick,False)) if s==1 else max(target,tickround(entry-abs(entry-stop),tick,True)),'target2':target,'qty':q,'risk':risk*q,'reward':reward*q,'rr':rr,'margin':margin*q,'leverage':lev,'multiplier':m,'fx':fx,'fee':fee,'slip':slip,'funding':funding,'fee_estimate':(entry+target)*q*m*fx*fee,'slippage_estimate':(entry+target)*q*m*fx*slip,'funding_estimate':entry*q*m*fx*funding}
 
-def setup(product,ticker,i,h,cfg,context=None,available=None):
+def setup(product,ticker,i,h,cfg,context=None,available=None,risk_available=None):
     p=i['price']; q=ticker.get('quotes') or {}; bid=num(q.get('best_bid')); ask=num(q.get('best_ask')); live=num(ticker.get('close')); 
     if not bid or not ask or not live or ask<bid:raise ValueError('Missing executable quotes')
     spread=(ask-bid)/((ask+bid)/2)*10000
@@ -121,9 +157,9 @@ def setup(product,ticker,i,h,cfg,context=None,available=None):
     drift=abs(live-p)>i['atr']*.6
     result=[]
     for direction,name in candidates:
-        s=1 if direction=='LONG' else -1; entry=ask if s==1 else bid; dist=max(i['atr']*1.5,entry-i['support'] if s==1 else i['resistance']-entry); stop=entry-s*dist; target=entry+s*dist*(cfg['rr']+.65); ctx=context(direction) if callable(context) else context; sc=score(i,h,direction,ticker,ctx); row={'direction':direction,'strategy':name,'price':live,'regime':regime(h),'strategy_tests':strategy_checks(i,h),**sc,'status':'Watchlist','reason':'Research score below qualification threshold'}
+        s=1 if direction=='LONG' else -1; entry=ask if s==1 else bid; dist=max(i['atr']*1.5,entry-i['support'] if s==1 else i['resistance']-entry); stop=entry-s*dist; ctx=context(direction) if callable(context) else context; sc=score(i,h,direction,ticker,ctx); row={'direction':direction,'strategy':name,'price':live,'regime':regime(h),'strategy_tests':strategy_checks(i,h),**sc,'status':'Watchlist','reason':'Research score below qualification threshold'}
         try:
-            risk=size_trade(product,entry,stop,target,direction,cfg,spread,available);row.update(risk)
+            target,source=select_target(product,entry,direction,i,name); row['target_method']=source; risk=size_trade(product,entry,stop,target,direction,cfg,spread,available,risk_available);row.update(risk)
             if drift or abs(entry-p)>i['atr']*.6:row.update(status='Watchlist',reason='Entry outside confirmed price range; wait for a fresh setup')
             elif ctx and ctx.get('news') is False:row.update(status='Watchlist',reason='Relevant news conflicts with direction')
             elif sc['core_score']>=cfg['min_score'] and not cfg['kill']:row.update(status='Qualified',reason='Core research rules and estimated risk passed; context coverage shown separately')
