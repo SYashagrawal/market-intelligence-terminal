@@ -3,8 +3,8 @@ from app.engine import *
 from test_core import product,history
 
 def test_flexible_rr_exposes_ratio():
-    r=size_trade(product(),1000,990,1010,'LONG',DEFAULT)
-    assert 0<r['rr']<2 and r['gross_rr']==pytest.approx(1)
+    r=size_trade(product(),1000,990,1015,'LONG',DEFAULT)
+    assert 0<r['rr']<2 and r['gross_rr']==pytest.approx(1.5)
     assert r['effective_risk_budget']==30
 
 def test_no_setup_exposes_closest_without_entry(monkeypatch):
