@@ -1,10 +1,11 @@
 import asyncio,time,uuid,os,datetime,re
 from .engine import *
 from .providers import Providers
+from .entry import latest_closed,watch_candidate,refine_entry,WATCH_LIMIT,WATCH_INTERVAL
 
 class Scanner:
     def __init__(self,store,api):
-        self.store=store;self.api=api;self.lock=asyncio.Lock();self.rows=[];self.products={};self.tickers={};self.stats={'state':'Idle','discovered':0,'eligible':0,'liquid':0,'analysed':0,'attempted':0,'data_failed':0,'no_setup':0,'watchlist':0,'excluded':0,'waiting':0,'rejected':0,'long':0,'short':0,'last':None,'next':None};self.last_quotes=0;self.task=None;self.stop=False;self.last_monitor=0;self.started=time.time()
+        self.store=store;self.api=api;self.lock=asyncio.Lock();self.rows=[];self.products={};self.tickers={};self.stats={'state':'Idle','discovered':0,'eligible':0,'liquid':0,'analysed':0,'attempted':0,'data_failed':0,'no_setup':0,'watchlist':0,'excluded':0,'waiting':0,'rejected':0,'long':0,'short':0,'last':None,'next':None};self.last_quotes=0;self.task=None;self.stop=False;self.last_monitor=0;self.started=time.time();self.last_watch=0;self.watch_task=None;self.watch_times={};self.stats.update(watch_checked=0,watch_last=None,watch_next=None,watch_error=None,watch_tracked=0,watch_promoted=0)
     @property
     def cfg(self):return self.store.data['settings']
     def limits(self,mode='real'):
@@ -45,6 +46,103 @@ class Scanner:
         try:spec(p)
         except ValueError as e:return str(e)
         return ''
+    def block_reason(self,sym,c):
+        _,_,reason=self.limits()
+        if c['kill'] or self.cfg['kill']:return 'Kill switch'
+        if self.api.market_status=='maintenance':return 'Exchange maintenance'
+        if reason:return reason
+        if any(t['state']=='Open' and t['mode']=='real' and t['symbol']==sym for t in self.store.data['trades']):return 'Existing exposure'
+        if c['news_blackout'] and any(n['severity']=='High' and n['source']=='Federal Reserve' and time.time()-n['time']<c['news_blackout_minutes']*60 for n in self.api.news):return 'Recent high-impact Fed release'
+        return ''
+    def quote_reason(self,p,t,c):
+        reason=self.eligible(p)
+        if reason:return reason
+        if not self.fresh(t):return 'Stale or missing ticker timestamp'
+        if num(t.get('turnover_usd'),0)<c['min_turnover']:return 'Low turnover'
+        q=t.get('quotes') or {};a=num(q.get('best_ask'));b=num(q.get('best_bid'))
+        if not a or not b or a<b or (a-b)/((a+b)/2)*10000>c['max_spread_bps']:return 'Missing or wide bid/ask'
+        return ''
+    def signal_quote_reason(self,row,q):
+        if not self.fresh(q):return 'Signal quote unavailable or stale'
+        book=q.get('quotes') or {};a=num(book.get('best_ask'));b=num(book.get('best_bid'))
+        if not a or not b or a<b or (a-b)/((a+b)/2)*10000>self.cfg['max_spread_bps']:return 'Missing or wide bid/ask'
+        d=1 if row['direction']=='LONG' else -1;e=a if d==1 else b;exit_px=b if d==1 else a
+        if d*(exit_px-row['stop'])<=0 or d*(exit_px-row['target'])>=0:return 'Stop or target already reached'
+        atr=num(row.get('entry_atr'),0)
+        if atr and abs(e-row['entry'])>.6*atr:return 'Entry price moved away; revalidation required'
+        if abs(e-row['stop'])/e*100>min(1.,self.cfg['max_stop_pct'])+1e-9:return 'Current entry exceeds stop distance cap'
+        if all(k in row for k in ('multiplier','fx','fee','funding')):
+            slip=(self.cfg['slippage_bps']+(a-b)/((a+b)/2)*5000)/10000
+            _,loss,_=pnl(e,row['stop'],1,row['direction'],row['multiplier'],row['fx'],row['fee'],slip,row['funding'])
+            _,reward,_=pnl(e,row['target'],1,row['direction'],row['multiplier'],row['fx'],row['fee'],slip,row['funding'])
+            if loss>=0 or reward/(-loss)+1e-9<MIN_NET_RR:return 'Current net reward below economic floor'
+        return ''
+    async def confirm_entry(self,row,p,t,i,h,c,budget,left,asset):
+        sym=row['symbol'];wide=row.get('reason','').startswith('Structural stop exceeds')
+        try:
+            f,g=await asyncio.gather(self.api.history(sym,'5m'),self.api.history(sym,'4h'))
+            if not latest_closed(f,'5m',time.time()) or not latest_closed(g,'4h',time.time()):raise ValueError('Latest 5m/4h candle pending')
+            fi,gi=indicators(f),indicators(g);row['confirmation_times']={'5m':f[-1]['time']+300,'4h':g[-1]['time']+14400}
+            for tf,x in (('5m',fi),('4h',gi)):
+                row['alignment'][tf]=x['trend'];reason=extra_confirmation(x,row['direction'],tf,row.get('qualification_path','Strict'))
+                if reason:return {**row,'status':'Watchlist','reason':reason}
+            if wide:
+                m=await self.api.history(sym,'1m')
+                if not latest_closed(m,'1m',time.time()):raise ValueError('Latest 1m candle pending')
+                mi=indicators(m)
+                try:row=refine_entry(p,t,row,i,h,fi,mi,f,m,c,self.api.context(asset,row['direction']),budget,left)
+                except ValueError as e:return {**row,'status':'Watchlist','reason':'Refinement: '+str(e)}
+                row['entry_atr']=mi['atr'];row['alignment']['1m']=mi['trend']
+            if not self.fresh(t):return {**row,'status':'Rejected','reason':'Quote expired during extended confirmation'}
+            return {**row,'status':'Qualified','reason':'Parent strategy, entry confirmation and estimated risk passed','revalidated_at':time.time()}
+        except (RuntimeError,ValueError,KeyError,TypeError,IndexError) as e:
+            return {**row,'status':'Watchlist','reason':'Entry confirmation unavailable: '+str(e)}
+    async def evaluate_candidates(self,sym,p,t,a,i,h,c,budget,left,asset):
+        candidates=setup(p,t,i,h,c,lambda d:self.api.context(asset,d),budget,left,return_all=True)
+        first=None;checked=[];attempts=0
+        for row in candidates:
+            row.update(symbol=sym,parent_time=a[-1]['time'],analysis_state='Analysed',created=time.time(),expires=time.time()+900,alignment={'15m':i['trend'],'1h':h['trend']},indicators=i,entry_atr=i['atr'],entry_path='15m confirmed')
+            reason=self.block_reason(sym,c)
+            if not self.fresh(t):reason='Quote expired during analysis'
+            if reason:
+                if row['status']!='No setup':row.update(status='Rejected',reason=reason)
+                return row
+            eligible=row['status'] in ('Qualified','Pending confirmation') or (row.get('reason','').startswith('Structural stop exceeds') and row.get('core_score',0)>=c['min_score'])
+            if eligible and attempts<3:
+                attempts+=1;row=await self.confirm_entry(row,p,t,i,h,c,budget,left,asset)
+            elif eligible:
+                row.update(status='Watchlist',reason='Alternative confirmation budget reached')
+            checked.append({'strategy':row.get('strategy'),'direction':row.get('direction'),'status':row['status'],'reason':row.get('reason')})
+            if first is None:first=row
+            if row['status']=='Qualified':row['alternatives_checked']=checked;return row
+        first['alternatives_checked']=checked
+        return first
+
+    async def publish(self,row,a,c):
+        sym=row['symbol'];reason=self.block_reason(sym,c)
+        if any(self.cfg[k]!=v for k,v in c.items() if k not in ('auto','interval')):reason='Settings changed during analysis'
+        if row.get('parent_time')!=a[-1]['time'] or not latest_closed(a,'15m',time.time()):reason='Parent candle changed; recheck required'
+        if row.get('entry_trigger_time') and not 0<=time.time()-row['entry_trigger_time']<60:reason='1m trigger expired before publication'
+        if any(not 0<=time.time()-ts<TF[tf] for tf,ts in row.get('confirmation_times',{}).items()):reason='Confirmation candle changed; recheck required'
+        if not reason:reason=self.quote_reason(self.products.get(sym,{}),self.tickers.get(sym,{}),c) or self.signal_quote_reason(row,self.tickers.get(sym,{}))
+        budget,left,_=self.limits()
+        if row.get('risk',0)>left+1e-9 or row.get('margin',0)>budget+1e-9:reason='Risk or margin budget changed'
+        if reason:row.update(status='Rejected',reason=reason);return
+        # No duplicate alert for the same direction, strategy and parent candle.
+        row['id']=hashlib.sha256(f'v17:{sym}:{row["direction"]}:{row["strategy"]}:{a[-1]["time"]}'.encode()).hexdigest()[:20]
+        old=next((x for x in self.store.data['signals'] if x['id']==row['id']),None)
+        if old:
+            row['created']=old['created'];row['expires']=old['expires']
+            if old['status']!='Qualified' or time.time()>old['expires']:
+                row.update(status='Expired' if time.time()>old['expires'] else old['status'],reason='Previous signal no longer active');return
+            # Keep original alert levels fixed. Revalidation must not silently rewrite them.
+            if self.signal_quote_reason(old,self.tickers.get(sym,{})):
+                old['status']='Invalidated';row.update(status='Invalidated',reason='Original entry no longer valid');return
+            if old.get('risk',0)>left+1e-9 or old.get('margin',0)>budget+1e-9:
+                old['status']='Invalidated';row.update(status='Invalidated',reason='Original risk budget no longer available');return
+            row.update({k:v for k,v in old.items() if k not in ('watch_checked_at','revalidated_at')});row['revalidated_at']=time.time();old['revalidated_at']=row['revalidated_at'];return
+        self.store.data['signals'].append(row.copy());self.store.data['signals']=self.store.data['signals'][-1000:];self.store.save()
+        await self.notify('signal:'+row['id'],f"MARKET INTELLIGENCE TERMINAL\n{sym} {row['direction']} | {row['strategy']}\nEntry {row['entry']} | Stop {row['stop']} | Target {row['target']}\nCore score {row['core_score']}/100 | Evidence {row['score']}/100 (not probability) | Net R/R 1:{row['rr']:.2f} (flexible)\nTarget method: {row['target_method']}\nQualification: {row.get('qualification_path','Strict')} | Entry: {row.get('entry_path','15m confirmed')}\nStop distance {row['stop_distance_pct']:.3f}% | Target distance {row['target_distance_pct']:.3f}%\nSized margin INR {row['margin']:.2f} | Planned risk INR {row['risk']:.2f} / effective budget {row['effective_risk_budget']:.2f} at {row['leverage']:g}x | Net reward INR {row['reward']:.2f}\nReference full allocation net loss at 1x INR {row['reference_loss_1x']:.2f}\nManual decision only. {os.getenv('APP_BASE_URL','')}")
     async def scan(self):
         if self.lock.locked():return
         async with self.lock:
@@ -72,28 +170,13 @@ class Scanner:
                         # Native 15m/1h core; all eight intervals available in coin view.
                         a,b=await asyncio.gather(self.api.history(sym,'15m'),self.api.history(sym,'1h'))
                         if not contiguous(a,900) or not contiguous(b,3600):raise ValueError('Insufficient contiguous candle history')
-                        if time.time()-(a[-1]['time']+900)>1800 or time.time()-(b[-1]['time']+3600)>7200:raise ValueError('Stale closed candle history')
-                        i,h=indicators(a),indicators(b);completed=True;self.stats['analysed']+=1;asset=p['underlying_asset']['symbol'].upper();row=setup(p,t,i,h,c,lambda d:self.api.context(asset,d),budget,riskleft);row.update(symbol=sym,analysis_state='Analysed',created=time.time(),expires=time.time()+900,alignment={'15m':i['trend'],'1h':h['trend']},indicators=i,derivatives={k:t.get(k) for k in ('oi','funding_rate','mark_price','spot_price','quotes')})
-                        if row['status']!='No setup' and (block or c['kill'] or self.api.market_status=='maintenance' or any(t0['state']=='Open' and t0['mode']=='real' and t0['symbol']==sym for t0 in self.store.data['trades'])):row.update(status='Rejected',reason=block or 'Kill switch / existing exposure')
-                        if not self.fresh(t):row.update(status='Rejected',reason='Quote expired during scan')
-                        if row['status'] in ('Qualified','Pending confirmation'):
-                            pending=row['status']=='Pending confirmation'
-                            # Recheck executable quote freshness and higher/lower timeframe evidence for candidates only.
-                            for tf in ('4h','5m'):
-                                try:
-                                    extra=await self.api.history(sym,tf)
-                                    if not contiguous(extra,TF[tf]) or time.time()-(extra[-1]['time']+TF[tf])>2*TF[tf]:raise ValueError('missing/stale history')
-                                    xi=indicators(extra);row['alignment'][tf]=xi['trend']
-                                    reason=extra_confirmation(xi,row['direction'],tf,row.get('qualification_path','Strict'))
-                                    if reason:row.update(status='Watchlist',reason=reason)
-                                except (RuntimeError,ValueError,KeyError):
-                                    row['alignment'][tf]=None;row.update(status='Watchlist',reason=f'{tf} confirmation unavailable')
-                            if not self.fresh(t):row.update(status='Rejected',reason='Quote expired during extended confirmation')
-                            if pending and row['status']=='Pending confirmation':row.update(status='Qualified',reason='Conditional ADX: aligned 1h trend, compensating 5m confirmation, 4h compatibility and estimated risk passed')
+                        if not latest_closed(a,'15m',time.time()) or not latest_closed(b,'1h',time.time()):raise ValueError('Stale closed candle history')
+                        i,h=indicators(a),indicators(b);completed=True;self.stats['analysed']+=1;asset=p['underlying_asset']['symbol'].upper()
+                        row=await self.evaluate_candidates(sym,p,t,a,i,h,c,budget,riskleft,asset)
+                        row['derivatives']={k:t.get(k) for k in ('oi','funding_rate','mark_price','spot_price','quotes')}
                         if row['status']=='Qualified':
-                            row['id']=hashlib.sha256(f'v16:{sym}:{row["direction"]}:{row["strategy"]}:{a[-1]["time"]}'.encode()).hexdigest()[:20];old=next((x for x in self.store.data['signals'] if x['id']==row['id']),None)
-                            if old:row['created']=old['created'];row['expires']=old['expires'];row['status']=old['status'] if old['status']!='Qualified' else ('Expired' if time.time()>old['expires'] else 'Qualified')
-                            else:self.store.data['signals'].append(row.copy());self.store.data['signals']=self.store.data['signals'][-1000:];self.store.save();await self.notify('signal:'+row['id'],f"MARKET INTELLIGENCE TERMINAL\n{sym} {row['direction']} | {row['strategy']}\nEntry {row['entry']} | Stop {row['stop']} | Target {row['target']}\nCore score {row['core_score']}/100 | Evidence {row['score']}/100 (not probability) | Net R/R 1:{row['rr']:.2f} (flexible)\nTarget method: {row['target_method']}\nQualification: {row.get('qualification_path','Strict')}\nStop distance {row['stop_distance_pct']:.3f}% | Target distance {row['target_distance_pct']:.3f}%\nSized margin INR {row['margin']:.2f} | Planned risk INR {row['risk']:.2f} / effective budget {row['effective_risk_budget']:.2f} at {row['leverage']:g}x | Net reward INR {row['reward']:.2f}\nReference full allocation net loss at 1x INR {row['reference_loss_1x']:.2f}\nManual decision only. {os.getenv('APP_BASE_URL','')}")
+                            row['revalidated_at']=time.time()
+                            await self.publish(row,a,c)
                         return row
                     except (ValueError,RuntimeError,KeyError,ZeroDivisionError,TypeError,IndexError) as e:
                         if not completed:self.stats['data_failed']+=1;self.stats['waiting']+=1
@@ -102,45 +185,167 @@ class Scanner:
                     if time.time()-self.last_quotes>40:
                         self.tickers=await self.api.tickers();self.last_quotes=time.time()
                     self.rows.extend(await asyncio.gather(*(analyse(sym,p,self.tickers.get(sym,t),turn) for sym,p,t,turn in queue[pos:pos+8])))
-                self.rows.sort(key=lambda r:(r['status']=='Qualified',r.get('core_score',0)),reverse=True);self.stats.update(state='Complete',last=time.time(),no_setup=sum(r['status']=='No setup' for r in self.rows),watchlist=sum(r['status']=='Watchlist' for r in self.rows),rejected=sum(r['status']=='Rejected' for r in self.rows),long=sum(r['status']=='Qualified' and r['direction']=='LONG' for r in self.rows),short=sum(r['status']=='Qualified' and r['direction']=='SHORT' for r in self.rows))
+                self.rows.sort(key=lambda r:(r['status']=='Qualified',r.get('core_score',0)),reverse=True);self.stats.update(state='Complete',last=time.time(),watch_tracked=sum(watch_candidate(r) for r in self.rows),no_setup=sum(r['status']=='No setup' for r in self.rows),watchlist=sum(r['status']=='Watchlist' for r in self.rows),rejected=sum(r['status']=='Rejected' for r in self.rows),long=sum(r['status']=='Qualified' and r['direction']=='LONG' for r in self.rows),short=sum(r['status']=='Qualified' and r['direction']=='SHORT' for r in self.rows))
                 active_ids={r.get('id') for r in self.rows if r['status']=='Qualified'}
                 for signal in self.store.data['signals']:
                     if signal['status']=='Qualified' and signal['id'] not in active_ids:signal['status']='Invalidated'
             except Exception as e:self.stats.update(state='Unavailable',error=type(e).__name__)
             finally:self.stats['next']=time.time()+self.cfg['interval'];self.store.save()
+    async def revalidate(self):
+        if self.lock.locked() or not self.cfg['auto'] or self.stats['state']!='Complete':return
+        async with self.lock:
+            c=dict(self.cfg);started=time.time();self.last_watch=started
+            pool=[r for r in self.rows if watch_candidate(r)]
+            self.stats.update(watch_last=started,watch_next=started+WATCH_INTERVAL,watch_tracked=len(pool),watch_checked=0,watch_error=None,watch_promoted=0)
+            if not pool:return
+            active=sorted([r for r in pool if r['status']=='Qualified'],key=lambda r:r.get('revalidated_at',0))
+            waiting=sorted([r for r in pool if r['status']!='Qualified'],key=lambda r:(self.watch_times.get(r['symbol'],0),-r.get('core_score',r.get('diagnostic_core_score',0))))
+            active_slots=min(len(active),WATCH_LIMIT//2) if waiting else min(len(active),WATCH_LIMIT)
+            selected=active[:active_slots]+waiting[:WATCH_LIMIT-active_slots]
+            if len(selected)<WATCH_LIMIT:selected+=active[active_slots:active_slots+WATCH_LIMIT-len(selected)]
+            try:
+                await self.api.refresh_context();quotes=await self.api.tickers();self.tickers.update(quotes);self.last_quotes=time.time()
+            except RuntimeError as e:
+                self.stats['watch_error']=str(e);return
+            async def check(old):
+                sym=old['symbol'];p=self.products.get(sym,{});t=quotes.get(sym,{})
+                self.watch_times[sym]=time.time();self.stats['watch_checked']+=1
+                reason=self.quote_reason(p,t,c) or self.block_reason(sym,c)
+                if reason:return {**old,'status':'Rejected','reason':reason,'watch_checked_at':time.time()}
+                try:
+                    a,b=await asyncio.gather(self.api.history(sym,'15m'),self.api.history(sym,'1h'))
+                    if not latest_closed(a,'15m',time.time()) or not latest_closed(b,'1h',time.time()):raise ValueError('Latest parent candle pending')
+                    i,h=indicators(a),indicators(b);asset=p['underlying_asset']['symbol'].upper();budget,left,_=self.limits()
+                    r=await self.evaluate_candidates(sym,p,t,a,i,h,c,budget,left,asset)
+                    r['watch_checked_at']=time.time()
+                    if time.time()-started>WATCH_INTERVAL:raise ValueError('Recheck expired')
+                    return r
+                except (RuntimeError,ValueError,KeyError,TypeError,IndexError,ZeroDivisionError) as e:
+                    return {**old,'status':'Watchlist','reason':'Recheck: '+str(e),'watch_checked_at':time.time()}
+            # Bounded, serial per group to protect the exchange quota.
+            for start in range(0,len(selected),2):
+                if not self.cfg['auto'] or time.time()-started>WATCH_INTERVAL:break
+                group=selected[start:start+2];results=await asyncio.gather(*(check(r) for r in group))
+                for old,r in zip(group,results):
+                    if r['status']=='Qualified':
+                        # Re-fetch current parent history from cache (no look-ahead), and recheck risk before publishing.
+                        try:
+                            a=await self.api.history(r['symbol'],'15m')
+                            if not latest_closed(a,'15m',time.time()) or time.time()-started>WATCH_INTERVAL or not self.fresh(quotes.get(r['symbol'],{})):raise ValueError('Recheck expired')
+                            await self.publish(r,a,c)
+                        except (RuntimeError,ValueError):r.update(status='Watchlist',reason='Recheck expired before publication')
+                    if old.get('id') and (r['status']!='Qualified' or r.get('id')!=old['id']):
+                        for x in self.store.data['signals']:
+                            if x['id']==old['id'] and x['status']=='Qualified':x['status']='Invalidated'
+                    self.stats['watch_promoted']+=int(old['status']!='Qualified' and r['status']=='Qualified')
+                    self.rows=[r if x['symbol']==r['symbol'] else x for x in self.rows]
+            self.stats.update(no_setup=sum(r['status']=='No setup' for r in self.rows),watchlist=sum(r['status']=='Watchlist' for r in self.rows),rejected=sum(r['status']=='Rejected' for r in self.rows),long=sum(r['status']=='Qualified' and r['direction']=='LONG' for r in self.rows),short=sum(r['status']=='Qualified' and r['direction']=='SHORT' for r in self.rows))
+            self.store.save()
+    async def recover_paper(self,t,now):
+        """Replay only fully closed minutes with unchanged, known stop/target levels.
+        Do not invent fills where history is missing or old levels are unknown.
+        """
+        if 'paper_cursor' not in t:
+            t['monitor_gap']=True
+            if t.get('created') and now-t['created']>60:
+                t['paper_review_required']='Legacy position: earlier protective levels cannot be reconstructed'
+                return False
+            t['paper_cursor']=int(math.ceil(now/60))*60
+        if t.get('paper_history_unrecoverable'):return False
+        end=int(now//60)*60;start=t['paper_cursor']
+        if start>=end:return not t.get('paper_review_required')
+        if end-start>300*60:
+            t['paper_history_unrecoverable']=True;t['monitor_gap']=True
+            t['paper_review_required']='Monitoring gap exceeds bounded 300-minute recovery; review manually'
+            return False
+        if t.get('paper_attempt_end')==end:return False
+        t['paper_attempt_end']=end
+        try:
+            levels=(t['stop'],t['target'],t['remaining'],t['paper_cursor'])
+            rows=await self.api.history(t['symbol'],'1m')
+            if t['state']!='Open' or levels!=(t['stop'],t['target'],t['remaining'],t['paper_cursor']):return False
+            rows=[b for b in rows if start<=b['time']<end]
+            if [b['time'] for b in rows]!=list(range(start,end,60)):
+                raise ValueError('Missing closed 1m candles')
+            event=paper_bar_event(t,rows)
+            if event:
+                price,at,reason=event
+                self.exit(t,price,t['remaining'],at=at,source=reason)
+                return False
+            t['paper_cursor']=end;t.pop('paper_review_required',None)
+            return True
+        except (RuntimeError,ValueError,KeyError,TypeError,IndexError,AttributeError):
+            t['monitor_gap']=True;t['paper_review_required']='Incomplete 1m recovery; automatic paper fills paused until verified'
+            return False
+
+    async def technical_review(self,t,now):
+        # Do not compete with a full scan; cache per closed 5m period and show age in UI.
+        if self.lock.locked():return
+        if t.get('technical_attempt_bucket')==int(now//300):return
+        t['technical_attempt_bucket']=int(now//300)
+        try:
+            f,g=await asyncio.gather(self.api.history(t['symbol'],'5m'),self.api.history(t['symbol'],'15m'))
+            at=time.time()
+            if not latest_closed(f,'5m',at) or not latest_closed(g,'15m',at) or len(f)<211:
+                raise ValueError('Closed-candle history unavailable')
+            st,why=exit_advice(t['direction'],indicators(f),indicators(f[:-1]),indicators(g))
+            old=t.get('technical_status');t.update(technical_status=st,technical_reason=why,technical_at=at)
+            if old!=st and st in ('EXIT CONSIDERATION','MOMENTUM WEAKENING','CAUTION: VOLATILITY'):
+                await self.notify(t['id']+':technical:'+st+':'+str(f[-1]['time']),f"{t['symbol']} | {st}\n{why}\nAdvisory only; no exchange order placed.")
+        except (RuntimeError,ValueError,KeyError,TypeError,IndexError,AttributeError):
+            t.update(technical_status='DATA UNAVAILABLE',technical_reason='Fresh closed-candle technical review unavailable',technical_at=time.time())
+
     async def monitor(self):
         active=[t for t in self.store.data['trades'] if t['state']=='Open'];signals=[x for x in self.store.data['signals'] if x['status']=='Qualified'];now=time.time()
         if not active and not signals and not self.products:return
         try:quotes=await self.api.tickers();self.tickers.update(quotes);self.last_quotes=now
         except RuntimeError:
-            for t in active:t['recommendation']='DATA UNAVAILABLE'
-            return
+            for t in active:t['recommendation']='DATA UNAVAILABLE';t['monitor_gap']=True
+            for x in signals:x['status']='Invalidated'
+            self.store.save();return
         for x in signals:
-            q=quotes.get(x['symbol'],{});px=num(q.get('close'));s=1 if x['direction']=='LONG' else -1;status='Expired' if now>x['expires'] else 'Invalidated' if px and self.fresh(q) and s*(px-x['stop'])<=0 else 'Qualified'
+            q=quotes.get(x['symbol'],{});px=num(q.get('close'));s=1 if x['direction']=='LONG' else -1;status='Expired' if now>x['expires'] or now-x.get('revalidated_at',x['created'])>180 else 'Invalidated' if self.signal_quote_reason(x,q) or self.block_reason(x['symbol'],self.cfg) else 'Qualified'
             if status!='Qualified':x['status']=status;await self.notify(x['id']+status,f"{x['symbol']} signal {status}")
         for t in active:
+            paper_ok=await self.recover_paper(t,now) if t['mode']=='paper' else True
+            if t['state']!='Open':continue
             q=quotes.get(t['symbol'],{});book=q.get('quotes') or {};price=num(book.get('best_bid' if t['direction']=='LONG' else 'best_ask'))
-            if not price or not self.fresh(q):t['recommendation']='DATA UNAVAILABLE';continue
+            if not price or not self.fresh(q):
+                t['recommendation']='DATA UNAVAILABLE';t['monitor_gap']=True;continue
+            if now-t.get('last_seen',t.get('created',now))>60:t['monitor_gap']=True
             gross,net,_=pnl(t['entry'],price,t['remaining'],t['direction'],t['multiplier'],t['fx'],t['fee'],t['slip'],t['funding']);t.update(price=price,gross=gross,unrealized=net,last_seen=now);st=trade_status(t,price)
             if st!=t.get('recommendation'):
                 t['recommendation']=st;await self.notify(t['id']+st,f"{t['symbol']} {t['mode']} | {st}\nPrice {price} | Estimated open P&L INR {net:.2f}\nNo exchange order placed.")
-            if t['mode']=='paper' and st in ('STOP-LOSS REACHED','TARGET REACHED'):self.exit(t,price,t['remaining'])
-            elif t['mode']=='paper' and st=='PARTIAL EXIT CONSIDERATION':
+            if t['mode']=='paper' and paper_ok and st in ('STOP-LOSS REACHED','TARGET REACHED'):self.exit(t,price,t['remaining'])
+            elif t['mode']=='paper' and paper_ok and st=='PARTIAL EXIT CONSIDERATION':
                 step=t.get('step',1);part=math.floor(t['remaining']*self.cfg['partial_pct']/100/step)*step
                 if 0<part<t['remaining']:self.exit(t,price,part)
-            elif st=='MOVE STOP TO BREAKEVEN CONSIDERATION' and t['mode']=='paper':
+            elif st=='MOVE STOP TO BREAKEVEN CONSIDERATION' and t['mode']=='paper' and paper_ok:
                 side=1 if t['direction']=='LONG' else -1
-                if side*(t['entry']-t['stop'])>0:t['stop']=t['entry']
+                if side*(t['entry']-t['stop'])>0:
+                    t['stop']=t['entry'];t['paper_cursor']=int(math.ceil(time.time()/60))*60;t['monitor_gap']=True
         self.store.save()
-    def exit(self,t,price,qty):
-        if not (0<qty<=t['remaining'] and price>0 and qty%t.get('step',1)==0):raise ValueError('Invalid exit quantity or price')
-        _,net,_=pnl(t['entry'],price,qty,t['direction'],t['multiplier'],t['fx'],t['fee'],t['slip'],t['funding']);t['realized']+=net;t['remaining']-=qty;t['exit_at']=time.time();t['partial_done']=True;t.setdefault('exits',[]).append({'price':price,'qty':qty,'net':net,'at':time.time()})
+        for t in active:
+            if t['state']=='Open':await self.technical_review(t,time.time())
+        self.store.save()
+    def exit(self,t,price,qty,at=None,source='Recorded / quote proxy'):
+        if not (math.isfinite(price) and math.isfinite(qty) and 0<qty<=t['remaining'] and price>0 and qty%t.get('step',1)==0):raise ValueError('Invalid exit quantity or price')
+        import copy
+        before=copy.deepcopy(t)
+        at=time.time() if at is None else at
+        _,net,_=pnl(t['entry'],price,qty,t['direction'],t['multiplier'],t['fx'],t['fee'],t['slip'],t['funding']);t['realized']+=net;t['remaining']-=qty;t['exit_at']=at;t['partial_done']=True;t.setdefault('exits',[]).append({'price':price,'qty':qty,'net':net,'at':at,'source':source})
         if t['remaining']==0:t.update(state='Closed',unrealized=0)
-        self.store.save()
+        elif t['mode']=='paper':
+            t['paper_cursor']=int(math.ceil(at/60))*60;t['monitor_gap']=True
+        try:self.store.save()
+        except Exception:
+            t.clear();t.update(before);raise
     async def loop(self):
         while not self.stop:
             try:
                 if time.time()-self.last_monitor>15:await self.monitor();self.last_monitor=time.time()
-                if self.cfg['auto'] and time.time()>=(self.stats['next'] or 0) and not self.lock.locked():self.task=asyncio.create_task(self.scan());self.stats['next']=time.time()+self.cfg['interval']
+                if self.cfg['auto'] and not self.lock.locked() and not (self.task and not self.task.done()) and not (self.watch_task and not self.watch_task.done()):
+                    if time.time()>=(self.stats['next'] or 0):self.task=asyncio.create_task(self.scan());self.stats['next']=time.time()+self.cfg['interval']
+                    elif time.time()-self.last_watch>=WATCH_INTERVAL and self.stats['state']=='Complete':self.watch_task=asyncio.create_task(self.revalidate())
             except Exception:self.stats['monitor_error']='Monitoring failed; check provider/database'
             await asyncio.sleep(3)
