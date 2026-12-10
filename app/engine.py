@@ -6,7 +6,7 @@ import numpy as np
 MIN_NET_RR=0.75  # Research assumption; not a validated edge.
 
 TF={'1m':60,'3m':180,'5m':300,'15m':900,'30m':1800,'1h':3600,'4h':14400,'1d':86400}
-DEFAULT={'capital':1000.,'risk':10.,'max_stop_pct':1.0,'leverage':3.,'allocation':1000.,'rr':2.,'min_score':80,'min_turnover':100000.,'max_spread_bps':20.,'slippage_bps':5.,'funding_reserve_bps':5.,'fx':85.,'daily_loss':30.,'portfolio_risk':30.,'max_positions':2,'interval':300,'auto':False,'kill':False,'news_blackout':True,'paper_capital':1000.,'partial_pct':50.,'cooldown_losses':3,'news_blackout_minutes':60}
+DEFAULT={'capital':1000.,'risk':10.,'max_stop_pct':1.0,'leverage':3.,'allocation':1000.,'rr':2.,'min_score':80,'min_turnover':100000.,'max_spread_bps':20.,'slippage_bps':5.,'funding_reserve_bps':5.,'fx':85.,'daily_loss':30.,'portfolio_risk':30.,'max_positions':2,'interval':300,'auto':False,'research_auto_paper':False,'kill':False,'news_blackout':True,'paper_capital':1000.,'partial_pct':50.,'cooldown_losses':3,'news_blackout_minutes':60}
 
 def num(x,default=None):
     try:
