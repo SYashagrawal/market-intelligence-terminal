@@ -1,7 +1,7 @@
 """Bounded research replay for V1.7 entry policy. No historical executable quotes/news."""
 from bisect import bisect_right
 from .entry import *
-from .timing import fast_setup, FAST_NAME, short_context, exhaustion_reason
+from .timing import fast_setup, research_setup, FAST_NAME, RESTART_NAME, short_context, exhaustion_reason
 
 
 def replay_entry(minutes, histories, product, cfg, refine=True, strategy='All', direction='Both', start=None, policy=None):
@@ -54,8 +54,8 @@ def replay_entry(minutes, histories, product, cfg, refine=True, strategy='All', 
             fi,f=at('5m',close_at);gi,g=at('4h',close_at);_,hr=at('1h',close_at)
             if fi is None or gi is None:skipped+=1;continue
             m=minutes[max(0,k-349):k+1]
-            if strategy not in ('All',FAST_NAME):continue
-            try:r=fast_setup(product,ticker,{'1m':m,'5m':f,'15m':a,'1h':hr,'4h':g},cfg0,lambda d:{},close_at,equity,riskleft,prepared=(fi,i,h,gi))
+            if strategy not in ('All',FAST_NAME,RESTART_NAME):continue
+            try:r=research_setup(product,ticker,{'1m':m,'5m':f,'15m':a,'1h':hr,'4h':g},cfg0,lambda d:{},close_at,equity,riskleft,prepared=(fi,i,h,gi),model=strategy)
             except ValueError:continue
             d=r['direction'];key=(r['entry_trigger_time'],d,r['strategy'])
             if direction not in ('Both',d) or key in used:continue
@@ -91,4 +91,4 @@ def replay_entry(minutes, histories, product, cfg, refine=True, strategy='All', 
     first=curve[0]['time'] if curve else minutes[210]['time'];split=first+.7*(minutes[-1]['time']-first)
     early=metrics([t for t in trades if t['at']<split]);late=metrics([t for t in trades if t['at']>=split]);streak=worst=0
     for t in trades:streak=streak+1 if t['net']<0 else 0;worst=max(worst,streak)
-    return {'trades':trades,'curve':curve,'metrics':{**metrics(trades),'gross_pnl':sum(t['gross'] for t in trades),'costs':sum(t['costs'] for t in trades),'max_drawdown_pct':max((r['drawdown'] for r in curve),default=0)*100,'consecutive_losses':worst},'groups':groups,'validation_periods':{'first_70_pct':early,'last_30_pct':late},'qualification_mode':('V1.9 independent 5m (1m replay)' if policy=='fast' else 'V1.9 legacy timing guard (1m replay)' if policy=='timing' else 'Watchlist + refined entry (1m replay)' if refine else 'Baseline (1m execution replay)'),'skipped_history':skipped,'coverage':(('Independent 5m route with derived 3m / fresh 1m trigger; ' if policy=='fast' else 'Legacy timing veto enabled; ' if policy=='timing' else '')+'Technical research proxy: independently closed 15m/1h/4h/5m candles, next-minute execution, conservative same-bar stop precedence and fixed spread/cost estimates. Legacy modes use strict + conditional ADX; baseline checks 15m boundaries; refinement/timing modes check each minute. The experimental route uses its independent 5m timing rules. Historical news, funding history, order books, actual watch queue and multi-asset exposure unavailable. 70/30 chronological segments are descriptive, not fitted or independent validation. No profitability claim.')}
+    return {'trades':trades,'curve':curve,'metrics':{**metrics(trades),'gross_pnl':sum(t['gross'] for t in trades),'costs':sum(t['costs'] for t in trades),'max_drawdown_pct':max((r['drawdown'] for r in curve),default=0)*100,'consecutive_losses':worst},'groups':groups,'validation_periods':{'first_70_pct':early,'last_30_pct':late},'qualification_mode':('V1.9 independent 5m (1m replay)' if policy=='fast' else 'V1.9 legacy timing guard (1m replay)' if policy=='timing' else 'Watchlist + refined entry (1m replay)' if refine else 'Baseline (1m execution replay)'),'skipped_history':skipped,'coverage':(('Independent paper routes: breakout and local swing reclaim; derived 3m / fresh 1m trigger; ' if policy=='fast' else 'Legacy timing veto enabled; ' if policy=='timing' else '')+'Technical research proxy: independently closed 15m/1h/4h/5m candles, next-minute execution, conservative same-bar stop precedence and fixed spread/cost estimates. Legacy modes use strict + conditional ADX; baseline checks 15m boundaries; refinement/timing modes check each minute. The experimental route uses its independent 5m timing rules. Historical news, funding history, order books, actual watch queue and multi-asset exposure unavailable. 70/30 chronological segments are descriptive, not fitted or independent validation. No profitability claim.')}
