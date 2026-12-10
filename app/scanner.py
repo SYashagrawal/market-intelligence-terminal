@@ -2,12 +2,12 @@ import asyncio,time,uuid,os,datetime,re
 from .engine import *
 from .providers import Providers
 from .entry import latest_closed,watch_candidate,refine_entry,WATCH_LIMIT,WATCH_INTERVAL
-from .timing import short_context,exhaustion_reason,fast_setup,FAST_BATCH
+from .timing import short_context,exhaustion_reason,research_setup,FAST_BATCH
 
 class Scanner:
     def __init__(self,store,api):
         self.store=store;self.api=api;self.lock=asyncio.Lock();self.rows=[];self.products={};self.tickers={};self.stats={'state':'Idle','discovered':0,'eligible':0,'liquid':0,'analysed':0,'attempted':0,'data_failed':0,'no_setup':0,'watchlist':0,'excluded':0,'waiting':0,'rejected':0,'long':0,'short':0,'last':None,'next':None};self.last_quotes=0;self.task=None;self.stop=False;self.last_monitor=0;self.started=time.time();self.last_watch=0;self.watch_task=None;self.watch_times={};self.stats.update(watch_checked=0,watch_last=None,watch_next=None,watch_error=None,watch_tracked=0,watch_promoted=0)
-        self.fast_rows={};self.fast_times={};self.stats.update(fast_checked=0,fast_last=None,fast_pending=0,fast_error=None)
+        self.fast_rows={};self.fast_times={};self.stats.update(fast_checked=0,fast_attempted=0,fast_last=None,fast_pending=0,fast_error=None)
     @property
     def cfg(self):return self.store.data['settings']
     def limits(self,mode='real'):
@@ -260,7 +260,7 @@ class Scanner:
         values=await asyncio.gather(*(self.api.history(sym,k) for k in keys))
         budget,left,_=self.limits('paper');asset=p['underlying_asset']['symbol'].upper()
         cfg={**c,'capital':c['paper_capital']+sum(x.get('realized',0) for x in self.store.data['trades'] if x['mode']=='paper')}
-        now=time.time();r=fast_setup(p,t,dict(zip(keys,values)),cfg,lambda d:self.api.context(asset,d),now,budget,left)
+        now=time.time();r=research_setup(p,t,dict(zip(keys,values)),cfg,lambda d:self.api.context(asset,d),now,budget,left)
         if not self.fresh(t):raise ValueError('Quote expired during experimental check')
         if self.paper_block_reason(sym,c):raise ValueError('Paper risk changed during check')
         if any(self.cfg[k]!=v for k,v in c.items() if k not in ('auto','interval','research_auto_paper')):raise ValueError('Settings changed during research')
@@ -298,7 +298,7 @@ class Scanner:
         # Separate rotating universe, not limited to successful 15m strategies.
         if self.lock.locked() or not self.cfg['auto'] or self.stats['state']!='Complete':return
         async with self.lock:
-            c=dict(self.cfg);started=time.time();self.stats.update(fast_last=started,fast_checked=0,fast_error=None)
+            c=dict(self.cfg);started=time.time();self.stats.update(fast_last=started,fast_checked=0,fast_attempted=0,fast_error=None)
             pool=[r for r in self.rows if r.get('analysis_state')=='Analysed' and r['symbol'] in self.products]
             self.stats['fast_pending']=len(pool)
             if c['kill'] or not pool:return
@@ -306,12 +306,14 @@ class Scanner:
             try:
                 quotes=await asyncio.wait_for(self.api.tickers(),timeout=12);self.tickers.update(quotes);self.last_quotes=time.time()
                 async def check(old):
-                    sym=old['symbol'];self.fast_times[sym]=time.time();self.stats['fast_checked']+=1
+                    sym=old['symbol'];self.stats['fast_attempted']+=1
                     try:
                         r=await self.fast_candidate(sym,self.products[sym],quotes.get(sym,{}),c)
                         # Freeze published levels for a given fresh minute trigger.
                         prior=self.fast_rows.get(sym)
-                        if prior and prior.get('id')==r['id']:r=prior
+                        if prior and prior.get('id')==r['id']:
+                            if prior.get('strategy')!=r.get('strategy'):raise ValueError('Paper model changed within trigger minute; wait for next closed candle')
+                            r=prior
                         self.fast_rows[sym]=r
                         events=self.store.data.setdefault('research_events',[])
                         if not any(x['id']==r['id'] for x in events):
@@ -326,6 +328,8 @@ class Scanner:
 
                     except (RuntimeError,ValueError,KeyError,TypeError,IndexError,ZeroDivisionError) as e:
                         self.fast_rows[sym]={'symbol':sym,'status':'Research pending','reason':str(e),'created':time.time()}
+                    # Count only completed evaluations; cancelled checks stay at the front of the queue.
+                    self.fast_times[sym]=time.time();self.stats['fast_checked']+=1
                 # Budget caps extra workload; never postpone the next full scan intentionally.
                 for j in range(0,min(FAST_BATCH,len(pool)),2):
                     remaining=min(25-(time.time()-started),(self.stats.get('next') or started+60)-time.time())
