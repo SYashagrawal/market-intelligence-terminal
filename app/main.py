@@ -118,7 +118,7 @@ async def research_paper(id:str):
             if reason or not sc.fast_visible(r):raise ValueError(reason or 'Experimental signal expired')
             # Re-evaluate closed candles; a different minute trigger requires a new signal.
             fresh=await sc.fast_candidate(sym,p,q,c)
-            if fresh['id']!=id or not sc.fast_visible(r):raise ValueError('Trigger changed or expired')
+            if fresh['id']!=id or fresh.get('strategy')!=r.get('strategy') or not sc.fast_visible(r):raise ValueError('Trigger changed or expired')
             sc.record_fast_paper(r,q,c)
             return {'message':'Experimental paper position recorded. No exchange order placed.'}
         except (ValueError,RuntimeError,KeyError,TypeError,ZeroDivisionError) as e:raise HTTPException(400,str(e))
