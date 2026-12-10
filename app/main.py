@@ -73,7 +73,7 @@ def state():
         if stored and stored['status']!='Qualified':r['status']=stored['status']
         if r.get('status')=='Qualified' and (now>r.get('expires',0) or now-r.get('revalidated_at',r.get('created',0))>180 or now-sc.last_quotes>120 or sc.cfg['kill'] or sc.stats['state']!='Complete' or bool(sc.signal_quote_reason(r,sc.tickers.get(r['symbol'],{})))):r.update(status='Expired',reason='Expired, stale or kill switch')
         rows.append(r)
-    return {'stats':sc.stats,'rows':rows,'settings':sc.cfg,'trades':db().data['trades'],'signals':db().data['signals'][-100:],'backtests':[{k:v for k,v in b.items() if k!='trades'} for b in db().data['backtests'][-5:]],'market':{k:sc.tickers.get(k,{}) for k in ('BTCUSD','ETHUSD')},'breadth':{'up':sum(num(t.get('ltp_change_24h'),0)>0 for t in sc.tickers.values()),'down':sum(num(t.get('ltp_change_24h'),0)<0 for t in sc.tickers.values())},'news':api().news,'macro':api().macro,'health':{**api().health,'Database':{'state':'Persistent PostgreSQL' if db().pg else 'SQLite — ephemeral on Render'},'WebSocket':api().health.get('WebSocket',{'state':'Initializing / REST fallback'}),'Account':{'state':'Manual capital / optional balance check'}},'alerts':list(db().data['alerts'].values())[-30:],'limits':sc.limits(),'exchange_status':api().market_status,'mark_stream':api().marks,'server_time':now,'started':sc.started,'last_quotes':sc.last_quotes}
+    return {'stats':sc.stats,'rows':rows,'research_rows':[{**r,'active':sc.fast_visible(r)} for r in sc.fast_rows.values() if r.get('status')=='Paper candidate']+[r for r in sc.fast_rows.values() if r.get('status')!='Paper candidate'],'research_events':db().data.get('research_events',[])[-30:],'settings':sc.cfg,'trades':db().data['trades'],'signals':db().data['signals'][-100:],'backtests':[{k:v for k,v in b.items() if k!='trades'} for b in db().data['backtests'][-5:]],'market':{k:sc.tickers.get(k,{}) for k in ('BTCUSD','ETHUSD')},'breadth':{'up':sum(num(t.get('ltp_change_24h'),0)>0 for t in sc.tickers.values()),'down':sum(num(t.get('ltp_change_24h'),0)<0 for t in sc.tickers.values())},'news':api().news,'macro':api().macro,'health':{**api().health,'Database':{'state':'Persistent PostgreSQL' if db().pg else 'SQLite — ephemeral on Render'},'WebSocket':api().health.get('WebSocket',{'state':'Initializing / REST fallback'}),'Account':{'state':'Manual capital / optional balance check'}},'alerts':list(db().data['alerts'].values())[-30:],'limits':sc.limits(),'exchange_status':api().market_status,'mark_stream':api().marks,'server_time':now,'started':sc.started,'last_quotes':sc.last_quotes}
 @app.post('/api/scan')
 async def scan():
     sc=s()
@@ -84,7 +84,7 @@ async def settings(req:Request):
     d=await req.json();cfg=dict(s().cfg)
     ranges={'capital':(1,1e8),'risk':(.01,1e6),'max_stop_pct':(.05,1),'leverage':(1,3),'allocation':(1,1e8),'rr':(1,10),'min_score':(70,100),'min_turnover':(0,1e10),'max_spread_bps':(1,100),'slippage_bps':(0,200),'funding_reserve_bps':(0,500),'fx':(1,1000),'daily_loss':(.01,1e6),'portfolio_risk':(.01,1e6),'max_positions':(1,10),'paper_capital':(1,1e8),'partial_pct':(1,99),'cooldown_losses':(1,20),'news_blackout_minutes':(1,1440)}
     for k,v in d.items():
-        if k in ('auto','kill','news_blackout'):
+        if k in ('auto','kill','news_blackout','research_auto_paper'):
             if type(v)!=bool:raise HTTPException(400,'Invalid boolean')
         elif k=='interval':
             if v not in (60,180,300,600,900):raise HTTPException(400,'Invalid interval')
@@ -95,16 +95,33 @@ async def settings(req:Request):
         else:raise HTTPException(400,'Unknown setting')
         cfg[k]=v
     if cfg['risk']>cfg['capital'] or cfg['portfolio_risk']>cfg['capital']:raise HTTPException(400,'Risk cannot exceed capital')
-    if any(cfg[k]!=s().cfg[k] for k in cfg if k not in ('auto','interval')):
+    if any(cfg[k]!=s().cfg[k] for k in cfg if k not in ('auto','interval','research_auto_paper')):
         for x in db().data['signals']:
             if x['status']=='Qualified':x['status']='Invalidated'
-        s().rows=[]
+        s().rows=[];s().fast_rows={}
     db().data['settings']=cfg;db().save();return {'message':'Settings saved'}
 @app.get('/api/coin/{symbol}')
 async def coin(symbol:str,tf:str='15m'):
     if tf not in TF or symbol not in s().products:raise HTTPException(400,'Select a discovered contract and timeframe')
     try:r=await api().history(symbol,tf);p=s().products[symbol];asset=p.get('underlying_asset',{}).get('symbol','').upper();return {'candles':r,'indicators':indicators(r) if len(r)>=210 else {},'product':p,'ticker':s().tickers.get(symbol,{}),'fundamentals':api().fundamentals.get(asset),'news':[x for x in api().news if asset in x['assets']],'signal':next((x for x in s().rows if x['symbol']==symbol),None)}
     except Exception:raise HTTPException(503,'Candle data unavailable')
+@app.post('/api/research/{id}/paper')
+async def research_paper(id:str):
+    # Dedicated endpoint cannot accept real mode or user-overridden fills/levels.
+    sc=s();r=next((r for r in sc.fast_rows.values() if r.get('id')==id),None)
+    if not r or not sc.fast_visible(r):raise HTTPException(400,'Experimental signal expired or blocked')
+    if sc.lock.locked():raise HTTPException(409,'Scanner busy; retry only while signal remains active')
+    async with sc.lock:
+        try:
+            sym=r['symbol'];p=sc.products[sym];quotes=await sc.api.tickers();sc.tickers.update(quotes);sc.last_quotes=time.time();q=quotes.get(sym,{})
+            c=dict(sc.cfg);reason=sc.paper_block_reason(sym,c) or sc.quote_reason(p,q,c) or sc.signal_quote_reason(r,q)
+            if reason or not sc.fast_visible(r):raise ValueError(reason or 'Experimental signal expired')
+            # Re-evaluate closed candles; a different minute trigger requires a new signal.
+            fresh=await sc.fast_candidate(sym,p,q,c)
+            if fresh['id']!=id or not sc.fast_visible(r):raise ValueError('Trigger changed or expired')
+            sc.record_fast_paper(r,q,c)
+            return {'message':'Experimental paper position recorded. No exchange order placed.'}
+        except (ValueError,RuntimeError,KeyError,TypeError,ZeroDivisionError) as e:raise HTTPException(400,str(e))
 @app.post('/api/trade')
 async def trade(req:Request):
     d=await req.json();sc=s();x=next((x for x in db().data['signals'] if x['id']==d.get('id')),None);mode=d.get('mode');
@@ -159,13 +176,13 @@ async def backtest(req:Request):
     sc.backtesting=True
     try:
         mode=d.get('qualification','Strict + conditional')
-        if mode not in ('Strict only','Strict + conditional','Baseline (1m execution replay)','Watchlist + refined entry (1m replay)'):raise ValueError('Invalid qualification mode')
-        if mode in ('Baseline (1m execution replay)','Watchlist + refined entry (1m replay)'):
+        if mode not in ('Strict only','Strict + conditional','Baseline (1m execution replay)','Watchlist + refined entry (1m replay)','V1.9 independent 5m (1m replay)','V1.9 legacy timing guard (1m replay)'):raise ValueError('Invalid qualification mode')
+        if mode in ('Baseline (1m execution replay)','Watchlist + refined entry (1m replay)','V1.9 independent 5m (1m replay)','V1.9 legacy timing guard (1m replay)'):
             if tf!='15m' or days>3:raise ValueError('Entry replay: choose 15m parent and 1–3 days (bounded Render workload)')
             # Completed UTC hour makes sequential comparisons share a stable window.
             end=int(time.time())//3600*3600;start=end-int(days*86400);keys=('15m','1h','4h','5m')
             series=await asyncio.gather(api().history(sym,'1m',start=start-350*60,end=end),*(api().history(sym,k,start=(start//TF[k]-350)*TF[k],end=end) for k in keys))
-            result=await asyncio.to_thread(replay_entry,series[0],dict(zip(keys,series[1:])),sc.products[sym],dict(sc.cfg),mode.startswith('Watchlist'),d.get('strategy','All'),d.get('direction','Both'),start)
+            result=await asyncio.to_thread(replay_entry,series[0],dict(zip(keys,series[1:])),sc.products[sym],dict(sc.cfg),not mode.startswith('Baseline'),d.get('strategy','All'),d.get('direction','Both'),start, 'fast' if mode.startswith('V1.9 independent') else 'timing' if mode.startswith('V1.9 legacy') else None)
             result.update(id=uuid.uuid4().hex,symbol=sym,tf=tf,days=days,at=time.time(),window_start=start,window_end=end);db().data['backtests']=(db().data['backtests']+[result])[-5:];db().save();return result
         end=int(time.time());start=end-int(days*86400)-TF[tf]*220
         r=await api().history(sym,tf,start=start,end=end);extra=None
