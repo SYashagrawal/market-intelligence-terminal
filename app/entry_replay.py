@@ -1,9 +1,10 @@
 """Bounded research replay for V1.7 entry policy. No historical executable quotes/news."""
 from bisect import bisect_right
 from .entry import *
+from .timing import fast_setup, FAST_NAME, short_context, exhaustion_reason
 
 
-def replay_entry(minutes, histories, product, cfg, refine=True, strategy='All', direction='Both', start=None):
+def replay_entry(minutes, histories, product, cfg, refine=True, strategy='All', direction='Both', start=None, policy=None):
     """Compare baseline and refined policy on same minute bars and same parent logic.
     Decisions use closed candles; fill proxy is next minute open plus adverse spread.
     No automatic tuning; chronological subperiod reporting is descriptive, not OOS fit.
@@ -49,6 +50,16 @@ def replay_entry(minutes, histories, product, cfg, refine=True, strategy='All', 
         if i['abnormal'] or h['abnormal'] or i['atr_pct']>4:continue
         px=bar['close'];ticker={'close':px,'quotes':{'best_bid':px*(1-half),'best_ask':px*(1+half)}}
         cfg0={**cfg,'capital':equity};riskleft=max(0,min(cfg['portfolio_risk'],cfg['daily_loss']+min(0,daily)))
+        if policy=='fast':
+            fi,f=at('5m',close_at);gi,g=at('4h',close_at);_,hr=at('1h',close_at)
+            if fi is None or gi is None:skipped+=1;continue
+            m=minutes[max(0,k-349):k+1]
+            if strategy not in ('All',FAST_NAME):continue
+            try:r=fast_setup(product,ticker,{'1m':m,'5m':f,'15m':a,'1h':hr,'4h':g},cfg0,lambda d:{},close_at,equity,riskleft,prepared=(fi,i,h,gi))
+            except ValueError:continue
+            d=r['direction'];key=(r['entry_trigger_time'],d,r['strategy'])
+            if direction not in ('Both',d) or key in used:continue
+            pending=(r,r['entry_atr'],key);continue
         try:r=setup(product,ticker,i,h,cfg0,available=equity,risk_available=riskleft)
         except ValueError:continue
         d=r.get('direction');name=r.get('strategy');key=(a[-1]['time'],d,name)
@@ -60,6 +71,12 @@ def replay_entry(minutes, histories, product, cfg, refine=True, strategy='All', 
         fi,f=at('5m',close_at);gi,_=at('4h',close_at)
         if fi is None or gi is None:skipped+=1;continue
         if any(extra_confirmation(x,d,tf,r.get('qualification_path','Strict')) for tf,x in (('5m',fi),('4h',gi))):continue
+        if policy=='timing':
+            m=minutes[max(0,k-349):k+1]
+            try:
+                mi,three=short_context(m,close_at)
+                if exhaustion_reason(d,fi,mi,three,m):continue
+            except ValueError:skipped+=1;continue
         atr=i['atr'];r['entry_path']='15m confirmed'
         if wide:
             m=minutes[max(0,k-349):k+1];mi=indicators(m)
@@ -74,4 +91,4 @@ def replay_entry(minutes, histories, product, cfg, refine=True, strategy='All', 
     first=curve[0]['time'] if curve else minutes[210]['time'];split=first+.7*(minutes[-1]['time']-first)
     early=metrics([t for t in trades if t['at']<split]);late=metrics([t for t in trades if t['at']>=split]);streak=worst=0
     for t in trades:streak=streak+1 if t['net']<0 else 0;worst=max(worst,streak)
-    return {'trades':trades,'curve':curve,'metrics':{**metrics(trades),'gross_pnl':sum(t['gross'] for t in trades),'costs':sum(t['costs'] for t in trades),'max_drawdown_pct':max((r['drawdown'] for r in curve),default=0)*100,'consecutive_losses':worst},'groups':groups,'validation_periods':{'first_70_pct':early,'last_30_pct':late},'qualification_mode':'Watchlist + refined entry (1m replay)' if refine else 'Baseline (1m execution replay)','skipped_history':skipped,'coverage':'Technical research proxy: independently closed 15m/1h/4h/5m candles, next-minute execution, conservative same-bar stop precedence and fixed spread/cost estimates. Both modes use strict + conditional ADX; only new mode checks each minute and permits the separate 5m/1m entry. Historical news, funding history, order books, actual watch queue and multi-asset exposure unavailable. 70/30 chronological segments are descriptive, not fitted or independent validation. No profitability claim.'}
+    return {'trades':trades,'curve':curve,'metrics':{**metrics(trades),'gross_pnl':sum(t['gross'] for t in trades),'costs':sum(t['costs'] for t in trades),'max_drawdown_pct':max((r['drawdown'] for r in curve),default=0)*100,'consecutive_losses':worst},'groups':groups,'validation_periods':{'first_70_pct':early,'last_30_pct':late},'qualification_mode':('V1.9 independent 5m (1m replay)' if policy=='fast' else 'V1.9 legacy timing guard (1m replay)' if policy=='timing' else 'Watchlist + refined entry (1m replay)' if refine else 'Baseline (1m execution replay)'),'skipped_history':skipped,'coverage':(('Independent 5m route with derived 3m / fresh 1m trigger; ' if policy=='fast' else 'Legacy timing veto enabled; ' if policy=='timing' else '')+'Technical research proxy: independently closed 15m/1h/4h/5m candles, next-minute execution, conservative same-bar stop precedence and fixed spread/cost estimates. Legacy modes use strict + conditional ADX; baseline checks 15m boundaries; refinement/timing modes check each minute. The experimental route uses its independent 5m timing rules. Historical news, funding history, order books, actual watch queue and multi-asset exposure unavailable. 70/30 chronological segments are descriptive, not fitted or independent validation. No profitability claim.')}
