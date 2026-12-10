@@ -2,10 +2,12 @@ import asyncio,time,uuid,os,datetime,re
 from .engine import *
 from .providers import Providers
 from .entry import latest_closed,watch_candidate,refine_entry,WATCH_LIMIT,WATCH_INTERVAL
+from .timing import short_context,exhaustion_reason,fast_setup,FAST_BATCH
 
 class Scanner:
     def __init__(self,store,api):
         self.store=store;self.api=api;self.lock=asyncio.Lock();self.rows=[];self.products={};self.tickers={};self.stats={'state':'Idle','discovered':0,'eligible':0,'liquid':0,'analysed':0,'attempted':0,'data_failed':0,'no_setup':0,'watchlist':0,'excluded':0,'waiting':0,'rejected':0,'long':0,'short':0,'last':None,'next':None};self.last_quotes=0;self.task=None;self.stop=False;self.last_monitor=0;self.started=time.time();self.last_watch=0;self.watch_task=None;self.watch_times={};self.stats.update(watch_checked=0,watch_last=None,watch_next=None,watch_error=None,watch_tracked=0,watch_promoted=0)
+        self.fast_rows={};self.fast_times={};self.stats.update(fast_checked=0,fast_last=None,fast_pending=0,fast_error=None)
     @property
     def cfg(self):return self.store.data['settings']
     def limits(self,mode='real'):
@@ -86,10 +88,12 @@ class Scanner:
             for tf,x in (('5m',fi),('4h',gi)):
                 row['alignment'][tf]=x['trend'];reason=extra_confirmation(x,row['direction'],tf,row.get('qualification_path','Strict'))
                 if reason:return {**row,'status':'Watchlist','reason':reason}
+            m=await self.api.history(sym,'1m')
+            mi,three=short_context(m,time.time())
+            timing=exhaustion_reason(row['direction'],fi,mi,three,m)
+            if timing:return {**row,'status':'Watchlist','reason':timing}
+            row['timing_review_at']=time.time();row['confirmation_times']['1m']=m[-1]['time']+60
             if wide:
-                m=await self.api.history(sym,'1m')
-                if not latest_closed(m,'1m',time.time()):raise ValueError('Latest 1m candle pending')
-                mi=indicators(m)
                 try:row=refine_entry(p,t,row,i,h,fi,mi,f,m,c,self.api.context(asset,row['direction']),budget,left)
                 except ValueError as e:return {**row,'status':'Watchlist','reason':'Refinement: '+str(e)}
                 row['entry_atr']=mi['atr'];row['alignment']['1m']=mi['trend']
@@ -120,7 +124,7 @@ class Scanner:
 
     async def publish(self,row,a,c):
         sym=row['symbol'];reason=self.block_reason(sym,c)
-        if any(self.cfg[k]!=v for k,v in c.items() if k not in ('auto','interval')):reason='Settings changed during analysis'
+        if any(self.cfg[k]!=v for k,v in c.items() if k not in ('auto','interval','research_auto_paper')):reason='Settings changed during analysis'
         if row.get('parent_time')!=a[-1]['time'] or not latest_closed(a,'15m',time.time()):reason='Parent candle changed; recheck required'
         if row.get('entry_trigger_time') and not 0<=time.time()-row['entry_trigger_time']<60:reason='1m trigger expired before publication'
         if any(not 0<=time.time()-ts<TF[tf] for tf,ts in row.get('confirmation_times',{}).items()):reason='Confirmation candle changed; recheck required'
@@ -241,6 +245,96 @@ class Scanner:
                     self.rows=[r if x['symbol']==r['symbol'] else x for x in self.rows]
             self.stats.update(no_setup=sum(r['status']=='No setup' for r in self.rows),watchlist=sum(r['status']=='Watchlist' for r in self.rows),rejected=sum(r['status']=='Rejected' for r in self.rows),long=sum(r['status']=='Qualified' and r['direction']=='LONG' for r in self.rows),short=sum(r['status']=='Qualified' and r['direction']=='SHORT' for r in self.rows))
             self.store.save()
+    def paper_block_reason(self,sym,c):
+        _,_,reason=self.limits('paper')
+        if c['kill'] or self.cfg['kill']:return 'Kill switch'
+        if self.api.market_status=='maintenance':return 'Exchange maintenance'
+        if reason:return reason
+        if any(t['state']=='Open' and t['mode']=='paper' and t['symbol']==sym for t in self.store.data['trades']):return 'Existing paper exposure'
+        if c['news_blackout'] and any(n['severity']=='High' and n['source']=='Federal Reserve' and time.time()-n['time']<c['news_blackout_minutes']*60 for n in self.api.news):return 'Recent high-impact Fed release'
+        return ''
+    async def fast_candidate(self,sym,p,t,c):
+        reason=self.quote_reason(p,t,c) or self.paper_block_reason(sym,c)
+        if reason:raise ValueError(reason)
+        keys=('1m','5m','15m','1h','4h')
+        values=await asyncio.gather(*(self.api.history(sym,k) for k in keys))
+        budget,left,_=self.limits('paper');asset=p['underlying_asset']['symbol'].upper()
+        cfg={**c,'capital':c['paper_capital']+sum(x.get('realized',0) for x in self.store.data['trades'] if x['mode']=='paper')}
+        now=time.time();r=fast_setup(p,t,dict(zip(keys,values)),cfg,lambda d:self.api.context(asset,d),now,budget,left)
+        if not self.fresh(t):raise ValueError('Quote expired during experimental check')
+        if self.paper_block_reason(sym,c):raise ValueError('Paper risk changed during check')
+        if any(self.cfg[k]!=v for k,v in c.items() if k not in ('auto','interval','research_auto_paper')):raise ValueError('Settings changed during research')
+        r.update(symbol=sym,id=hashlib.sha256(f"paper19:{sym}:{r['direction']}:{r['entry_trigger_time']}".encode()).hexdigest()[:20],created=now,expires=r['entry_trigger_time']+60)
+        return r
+    def fast_visible(self,r):
+        if r.get('status')!='Paper candidate' or not r.get('paper_only'):return False
+        if self.stats['state']!='Complete' or self.cfg['kill'] or not self.cfg['auto'] or time.time()>=r['expires']:return False
+        q=self.tickers.get(r['symbol'],{})
+        return not (self.paper_block_reason(r['symbol'],self.cfg) or self.quote_reason(self.products.get(r['symbol'],{}),q,self.cfg) or self.signal_quote_reason(r,q) or any(x.get('signal_id')==r['id'] for x in self.store.data['trades']))
+    def record_fast_paper(self,r,q,c,automatic=False):
+        """Single paper-only execution proxy. No network or await during reservation/save."""
+        if not self.cfg['auto'] or (automatic and not self.cfg.get('research_auto_paper')):raise ValueError('Paper sampling disabled')
+        if any(self.cfg[k]!=v for k,v in c.items() if k not in ('auto','interval','research_auto_paper')):raise ValueError('Settings changed')
+        sym=r['symbol'];p=self.products[sym]
+        if not self.fast_visible(r) or self.quote_reason(p,q,c) or self.signal_quote_reason(r,q):raise ValueError('Paper signal expired or quote changed')
+        # Tight quote freshness for the experimental fill, unlike display-only quotes.
+        ts=num(q.get('timestamp'))
+        if ts is not None and ts>1e15:ts/=1e6
+        elif ts is not None and ts>1e12:ts/=1000
+        if ts is None or not -10<=time.time()-ts<=20:raise ValueError('Paper fill quote too old')
+        budget,left,reason=self.limits('paper')
+        if reason:raise ValueError(reason)
+        book=q['quotes'];ask=float(book['best_ask']);bid=float(book['best_bid']);entry=ask if r['direction']=='LONG' else bid
+        cfg={**c,'capital':c['paper_capital']+sum(t.get('realized',0) for t in self.store.data['trades'] if t['mode']=='paper')}
+        sized=size_trade(p,entry,r['stop'],r['target'],r['direction'],cfg,(ask-bid)/((ask+bid)/2)*10000,budget,left)
+        t={**sized,'id':uuid.uuid4().hex,'signal_id':r['id'],'symbol':sym,'direction':r['direction'],'strategy':r['strategy'],'entry_path':r['entry_path'],'paper_only':True,'mode':'paper','remaining':sized['qty'],'step':spec(p)['step'],'initial_stop':sized['stop'],'created':time.time(),'state':'Open','realized':0,'unrealized':None,'recommendation':'WAIT FOR CONFIRMATION','note':'V1.9 experimental paper entry; quote proxy, not exchange execution','automatic_paper':automatic}
+        t['paper_cursor']=int(math.ceil(t['created']/60))*60
+        self.store.data['trades'].append(t)
+        try:self.store.save()
+        except Exception:
+            self.store.data['trades'].remove(t);raise RuntimeError('Paper record not saved')
+        return t
+    async def research_cycle(self):
+        # Separate rotating universe, not limited to successful 15m strategies.
+        if self.lock.locked() or not self.cfg['auto'] or self.stats['state']!='Complete':return
+        async with self.lock:
+            c=dict(self.cfg);started=time.time();self.stats.update(fast_last=started,fast_checked=0,fast_error=None)
+            pool=[r for r in self.rows if r.get('analysis_state')=='Analysed' and r['symbol'] in self.products]
+            self.stats['fast_pending']=len(pool)
+            if c['kill'] or not pool:return
+            pool.sort(key=lambda r:(self.fast_times.get(r['symbol'],0),-r.get('core_score',r.get('diagnostic_core_score',0))))
+            try:
+                quotes=await asyncio.wait_for(self.api.tickers(),timeout=12);self.tickers.update(quotes);self.last_quotes=time.time()
+                async def check(old):
+                    sym=old['symbol'];self.fast_times[sym]=time.time();self.stats['fast_checked']+=1
+                    try:
+                        r=await self.fast_candidate(sym,self.products[sym],quotes.get(sym,{}),c)
+                        # Freeze published levels for a given fresh minute trigger.
+                        prior=self.fast_rows.get(sym)
+                        if prior and prior.get('id')==r['id']:r=prior
+                        self.fast_rows[sym]=r
+                        events=self.store.data.setdefault('research_events',[])
+                        if not any(x['id']==r['id'] for x in events):
+                            events.append(r.copy());self.store.data['research_events']=events[-500:];self.store.save()
+                        if c.get('research_auto_paper') and self.cfg.get('research_auto_paper'):
+                            try:
+                                # Re-fetch executable quote; never silently change the published stop or target.
+                                fresh_quotes=await self.api.tickers();self.tickers.update(fresh_quotes);self.last_quotes=time.time()
+                                self.record_fast_paper(r,fresh_quotes.get(sym,{}),c,automatic=True)
+                                r['sample_result']='Simulated paper entry recorded'
+                            except (RuntimeError,ValueError,KeyError,TypeError,ZeroDivisionError) as e:r['sample_result']='Paper entry not recorded: '+str(e)
+
+                    except (RuntimeError,ValueError,KeyError,TypeError,IndexError,ZeroDivisionError) as e:
+                        self.fast_rows[sym]={'symbol':sym,'status':'Research pending','reason':str(e),'created':time.time()}
+                # Budget caps extra workload; never postpone the next full scan intentionally.
+                for j in range(0,min(FAST_BATCH,len(pool)),2):
+                    remaining=min(25-(time.time()-started),(self.stats.get('next') or started+60)-time.time())
+                    if remaining<=1 or not self.cfg['auto']:break
+                    await asyncio.wait_for(asyncio.gather(*(check(r) for r in pool[j:j+2])),timeout=remaining)
+            except (RuntimeError,TimeoutError,ValueError) as e:self.stats['fast_error']='Research cycle deferred: '+type(e).__name__
+    async def watch_cycle(self):
+        await self.revalidate()
+        await self.research_cycle()
     async def recover_paper(self,t,now):
         """Replay only fully closed minutes with unchanged, known stop/target levels.
         Do not invent fills where history is missing or old levels are unknown.
@@ -346,6 +440,6 @@ class Scanner:
                 if time.time()-self.last_monitor>15:await self.monitor();self.last_monitor=time.time()
                 if self.cfg['auto'] and not self.lock.locked() and not (self.task and not self.task.done()) and not (self.watch_task and not self.watch_task.done()):
                     if time.time()>=(self.stats['next'] or 0):self.task=asyncio.create_task(self.scan());self.stats['next']=time.time()+self.cfg['interval']
-                    elif time.time()-self.last_watch>=WATCH_INTERVAL and self.stats['state']=='Complete':self.watch_task=asyncio.create_task(self.revalidate())
+                    elif time.time()-self.last_watch>=WATCH_INTERVAL and self.stats['state']=='Complete':self.watch_task=asyncio.create_task(self.watch_cycle())
             except Exception:self.stats['monitor_error']='Monitoring failed; check provider/database'
             await asyncio.sleep(3)
