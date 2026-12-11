@@ -10,6 +10,7 @@ from .scanner import Scanner
 from .engine import *
 from .backtest import run_backtest
 from .entry_replay import replay_entry
+from .streamlined import MODELS
 
 ROOT=Path(__file__).parent; sessions={};attempts={};appsecret=os.getenv('APP_SECRET_KEY','');username=os.getenv('ADMIN_USERNAME','admin');passwordhash=os.getenv('ADMIN_PASSWORD_HASH','');password=os.getenv('ADMIN_PASSWORD','')
 # No default password. Raw environment password is hashed in memory at startup.
@@ -24,7 +25,7 @@ async def lifespan(app):
     if not passwordhash and password:passwordhash=make_hash(password)
     if len(appsecret)<32 or not passwordhash:raise RuntimeError('Set APP_SECRET_KEY (32+ characters) and ADMIN_PASSWORD (12+ characters) or ADMIN_PASSWORD_HASH in environment')
     if password and len(password)<12:raise RuntimeError('ADMIN_PASSWORD must contain at least 12 characters')
-    app.state.store=Store();app.state.api=Providers(store=app.state.store);await app.state.api.start();app.state.scanner=Scanner(app.state.store,app.state.api)
+    app.state.store=Store();app.state.api=Providers(store=app.state.store);await app.state.api.start();app.state.scanner=Scanner(app.state.store,app.state.api,streamlined=True)
     if os.getenv('DELTA_WEBSOCKET','true').lower()=='true':app.state.api.ws_task=asyncio.create_task(app.state.api.websocket())
     # Historical persisted signals never restored as new live opportunities.
     for x in app.state.store.data['signals']:
@@ -73,7 +74,7 @@ def state():
         if stored and stored['status']!='Qualified':r['status']=stored['status']
         if r.get('status')=='Qualified' and (now>r.get('expires',0) or now-r.get('revalidated_at',r.get('created',0))>180 or now-sc.last_quotes>120 or sc.cfg['kill'] or sc.stats['state']!='Complete' or bool(sc.signal_quote_reason(r,sc.tickers.get(r['symbol'],{})))):r.update(status='Expired',reason='Expired, stale or kill switch')
         rows.append(r)
-    return {'stats':sc.stats,'rows':rows,'research_rows':[{**r,'active':sc.fast_visible(r)} for r in sc.fast_rows.values() if r.get('status')=='Paper candidate']+[r for r in sc.fast_rows.values() if r.get('status')!='Paper candidate'],'research_events':db().data.get('research_events',[])[-30:],'settings':sc.cfg,'trades':db().data['trades'],'signals':db().data['signals'][-100:],'backtests':[{k:v for k,v in b.items() if k!='trades'} for b in db().data['backtests'][-5:]],'market':{k:sc.tickers.get(k,{}) for k in ('BTCUSD','ETHUSD')},'breadth':{'up':sum(num(t.get('ltp_change_24h'),0)>0 for t in sc.tickers.values()),'down':sum(num(t.get('ltp_change_24h'),0)<0 for t in sc.tickers.values())},'news':api().news,'macro':api().macro,'health':{**api().health,'Database':{'state':'Persistent PostgreSQL' if db().pg else 'SQLite — ephemeral on Render'},'WebSocket':api().health.get('WebSocket',{'state':'Initializing / REST fallback'}),'Account':{'state':'Manual capital / optional balance check'}},'alerts':list(db().data['alerts'].values())[-30:],'limits':sc.limits(),'exchange_status':api().market_status,'mark_stream':api().marks,'server_time':now,'started':sc.started,'last_quotes':sc.last_quotes}
+    return {'strategy_policy':'V2.0 5m structured execution' if sc.streamlined else 'Legacy','stats':sc.stats,'rows':rows,'research_rows':[{**r,'active':sc.fast_visible(r)} for r in sc.fast_rows.values() if r.get('status')=='Paper candidate']+[r for r in sc.fast_rows.values() if r.get('status')!='Paper candidate'],'research_events':db().data.get('research_events',[])[-30:],'settings':sc.cfg,'trades':db().data['trades'],'signals':db().data['signals'][-100:],'backtests':[{k:v for k,v in b.items() if k!='trades'} for b in db().data['backtests'][-5:]],'market':{k:sc.tickers.get(k,{}) for k in ('BTCUSD','ETHUSD')},'breadth':{'up':sum(num(t.get('ltp_change_24h'),0)>0 for t in sc.tickers.values()),'down':sum(num(t.get('ltp_change_24h'),0)<0 for t in sc.tickers.values())},'news':api().news,'macro':api().macro,'health':{**api().health,'Database':{'state':'Persistent PostgreSQL' if db().pg else 'SQLite — ephemeral on Render'},'WebSocket':api().health.get('WebSocket',{'state':'Initializing / REST fallback'}),'Account':{'state':'Manual capital / optional balance check'}},'alerts':list(db().data['alerts'].values())[-30:],'limits':sc.limits(),'exchange_status':api().market_status,'mark_stream':api().marks,'server_time':now,'started':sc.started,'last_quotes':sc.last_quotes}
 @app.post('/api/scan')
 async def scan():
     sc=s()
@@ -176,13 +177,16 @@ async def backtest(req:Request):
     sc.backtesting=True
     try:
         mode=d.get('qualification','Strict + conditional')
-        if mode not in ('Strict only','Strict + conditional','Baseline (1m execution replay)','Watchlist + refined entry (1m replay)','V1.9 independent 5m (1m replay)','V1.9 legacy timing guard (1m replay)'):raise ValueError('Invalid qualification mode')
-        if mode in ('Baseline (1m execution replay)','Watchlist + refined entry (1m replay)','V1.9 independent 5m (1m replay)','V1.9 legacy timing guard (1m replay)'):
+        strategy=d.get('strategy','All'); new_mode=mode=='V2.0 structured 5m (1m fills)'; paper_models=('5m pullback restart (paper research)','1m reclaim / 5m pullback (paper research)')
+        if (new_mode and strategy not in ('All',*MODELS)) or (not new_mode and strategy in MODELS):raise ValueError('V2.0 replay requires All or a V2.0 strategy')
+        if (strategy in paper_models and not mode.startswith('V1.9 independent')) or (mode.startswith('V1.9 independent') and strategy not in ('All',*paper_models)):raise ValueError('Select a strategy compatible with the replay mode: independent 5m requires All or paper research')
+        if mode not in ('Strict only','Strict + conditional','Baseline (1m execution replay)','Watchlist + refined entry (1m replay)','V1.9 independent 5m (1m replay)','V1.9 legacy timing guard (1m replay)','V2.0 structured 5m (1m fills)'):raise ValueError('Invalid qualification mode')
+        if mode in ('Baseline (1m execution replay)','Watchlist + refined entry (1m replay)','V1.9 independent 5m (1m replay)','V1.9 legacy timing guard (1m replay)','V2.0 structured 5m (1m fills)'):
             if tf!='15m' or days>3:raise ValueError('Entry replay: choose 15m parent and 1–3 days (bounded Render workload)')
             # Completed UTC hour makes sequential comparisons share a stable window.
             end=int(time.time())//3600*3600;start=end-int(days*86400);keys=('15m','1h','4h','5m')
             series=await asyncio.gather(api().history(sym,'1m',start=start-350*60,end=end),*(api().history(sym,k,start=(start//TF[k]-350)*TF[k],end=end) for k in keys))
-            result=await asyncio.to_thread(replay_entry,series[0],dict(zip(keys,series[1:])),sc.products[sym],dict(sc.cfg),not mode.startswith('Baseline'),d.get('strategy','All'),d.get('direction','Both'),start, 'fast' if mode.startswith('V1.9 independent') else 'timing' if mode.startswith('V1.9 legacy') else None)
+            result=await asyncio.to_thread(replay_entry,series[0],dict(zip(keys,series[1:])),sc.products[sym],dict(sc.cfg),not mode.startswith('Baseline'),d.get('strategy','All'),d.get('direction','Both'),start, 'structured' if new_mode else 'fast' if mode.startswith('V1.9 independent') else 'timing' if mode.startswith('V1.9 legacy') else None)
             result.update(id=uuid.uuid4().hex,symbol=sym,tf=tf,days=days,at=time.time(),window_start=start,window_end=end);db().data['backtests']=(db().data['backtests']+[result])[-5:];db().save();return result
         end=int(time.time());start=end-int(days*86400)-TF[tf]*220
         r=await api().history(sym,tf,start=start,end=end);extra=None
