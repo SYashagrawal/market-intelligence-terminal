@@ -3,7 +3,7 @@ from .engine import *
 from .providers import Providers
 from .entry import latest_closed,watch_candidate,refine_entry,WATCH_LIMIT,WATCH_INTERVAL
 from .timing import short_context,exhaustion_reason,research_setup,FAST_BATCH
-from .streamlined import streamlined_setup,StructuredRejection
+from .streamlined import streamlined_setup,StructuredRejection,classic_scores,score_paper_setup,PAPER_SCORE_MIN
 
 class Scanner:
     def __init__(self,store,api,streamlined=False):
@@ -106,19 +106,35 @@ class Scanner:
             return {**row,'status':'Watchlist','reason':'Entry confirmation unavailable: '+str(e)}
     async def evaluate_candidates(self,sym,p,t,a,i,h,c,budget,left,asset):
         if self.streamlined:
-            base={'symbol':sym,'parent_time':a[-1]['time'],'analysis_state':'Analysed','created':time.time(),'price':num(t.get('close')),'entry_path':'15m context / 5m execution'}
-            reason=self.quote_reason(p,t,c) or self.block_reason(sym,c)
-            if reason:return {**base,'status':'Rejected','reason':reason}
+            scores=classic_scores(i,h,t);best=max(scores,key=scores.get)
+            base={'symbol':sym,'parent_time':a[-1]['time'],'analysis_state':'Analysed','created':time.time(),'price':num(t.get('close')),'entry_path':'15m context / 5m execution','classic_scores':scores,'core_score':scores[best],'diagnostic_core_score':scores[best],'paper_direction':best,'paper_core_score':scores[best]}
+            reason=self.quote_reason(p,t,c)
+            if reason:return {**base,'status':'Rejected','reason':reason,'paper_reason':reason}
             try:
                 f,hr,g=await asyncio.gather(self.api.history(sym,'5m'),self.api.history(sym,'1h'),self.api.history(sym,'4h'))
-                now=time.time()
-                r=streamlined_setup(p,t,{'5m':f,'15m':a,'1h':hr,'4h':g},c,lambda d:self.api.context(asset,d),now,budget,left)
-                return {**base,**r,'expires':r['entry_trigger_time']+300,'revalidated_at':now}
+                now=time.time();series={'5m':f,'15m':a,'1h':hr,'4h':g};prepared=tuple(indicators(series[k]) for k in ('5m','15m','1h','4h'))
+                scores=classic_scores(prepared[1],prepared[2],t);best=max(scores,key=scores.get)
+                base.update(classic_scores=scores,core_score=scores[best],diagnostic_core_score=scores[best],paper_direction=best,paper_core_score=scores[best])
+                if scores[best]>=PAPER_SCORE_MIN:
+                    pb,pl,pr=self.limits('paper');pr=self.paper_block_reason(sym,c) or pr
+                    if pr:base['paper_reason']=pr
+                    else:
+                        pcfg={**c,'capital':c['paper_capital']+sum(x.get('realized',0) for x in self.store.data['trades'] if x['mode']=='paper')}
+                        try:
+                            preview=score_paper_setup(p,t,series,pcfg,lambda d:self.api.context(asset,d),now,pb,pl,best,prepared=prepared)
+                            base.update(paper_reason='Risk checks passed at scan; fresh recheck on click',paper_preview={k:preview[k] for k in ('entry','stop','target','rr','stop_distance_pct','risk')})
+                        except (ValueError,KeyError,TypeError,ZeroDivisionError) as ex:base['paper_reason']=str(ex)
+                reason=self.block_reason(sym,c)
+                if reason:return {**base,'status':'Rejected','reason':reason}
+                r=streamlined_setup(p,t,series,c,lambda d:self.api.context(asset,d),now,budget,left,prepared=prepared)
+                return {**base,**r,'structured_score':r['core_score'],'core_score':scores[r['direction']],'expires':r['entry_trigger_time']+300,'revalidated_at':now}
             except (ValueError,RuntimeError,KeyError,TypeError,IndexError,ZeroDivisionError) as ex:
                 msg=str(ex)
-                if isinstance(ex,StructuredRejection) and ex.candidate:return {**base,**ex.candidate,'reason':msg}
-                # Recheck these during the next watchlist cycle; don't count missing data as no setup.
-                data=msg.startswith(('Fresh valid','Delta:','Delta rate','Executable quote','Invalid execution ATR'))
+                if isinstance(ex,StructuredRejection) and ex.candidate:
+                    candidate=ex.candidate
+                    return {**base,**candidate,'structured_score':candidate['core_score'],'core_score':scores[candidate['direction']],'reason':msg}
+                data=msg.startswith(('Fresh valid','Delta:','Delta rate','Executable quote','Invalid execution ATR')) or isinstance(ex,(IndexError,KeyError,RuntimeError))
+                if data:base.pop('paper_preview',None);base['paper_reason']=msg
                 return {**base,'status':'Data failure' if data else 'No setup','analysis_state':'Data failure' if data else 'Analysed','reason':msg}
         candidates=setup(p,t,i,h,c,lambda d:self.api.context(asset,d),budget,left,return_all=True)
         first=None;checked=[];attempts=0
@@ -213,9 +229,13 @@ class Scanner:
                 for signal in self.store.data['signals']:
                     if signal['status']=='Qualified' and signal['id'] not in active_ids:signal['status']='Invalidated'
             except Exception as e:self.stats.update(state='Unavailable',error=type(e).__name__)
-            finally:self.stats['next']=time.time()+self.cfg['interval'];self.store.save()
+            finally:
+                now=time.time();interval=self.cfg['interval']
+                # Default 5m scan starts just after the next closed execution candle.
+                self.stats['next']=(int((now-10)//300)+1)*300+10 if self.streamlined and interval==300 else now+interval
+                self.store.save()
     def is_watch_candidate(self,r):
-        return watch_candidate(r) or (self.streamlined and r.get('analysis_state')=='Analysed' and r.get('blocking_reason','').startswith(('Price moved away','No room','Net reward below','Structural stop exceeds')))
+        return watch_candidate(r) or (self.streamlined and r.get('analysis_state')=='Analysed' and (r.get('paper_core_score',0)>=PAPER_SCORE_MIN or r.get('blocking_reason','').startswith(('Price moved away','No room','Net reward below','Structural stop exceeds'))))
     async def revalidate(self):
         if self.lock.locked() or not self.cfg['auto'] or self.stats['state']!='Complete':return
         async with self.lock:
@@ -235,7 +255,7 @@ class Scanner:
             async def check(old):
                 sym=old['symbol'];p=self.products.get(sym,{});t=quotes.get(sym,{})
                 self.watch_times[sym]=time.time();self.stats['watch_checked']+=1
-                reason=self.quote_reason(p,t,c) or self.block_reason(sym,c)
+                reason=self.quote_reason(p,t,c) or ('' if self.streamlined else self.block_reason(sym,c))
                 if reason:return {**old,'status':'Rejected','reason':reason,'watch_checked_at':time.time()}
                 try:
                     a,b=await asyncio.gather(self.api.history(sym,'15m'),self.api.history(sym,'1h'))
@@ -288,6 +308,43 @@ class Scanner:
         if any(self.cfg[k]!=v for k,v in c.items() if k not in ('auto','interval','research_auto_paper')):raise ValueError('Settings changed during research')
         r.update(symbol=sym,id=hashlib.sha256(f"{'paper20' if self.streamlined else 'paper19'}:{sym}:{r['direction']}:{r['entry_trigger_time']}".encode()).hexdigest()[:20],created=now,expires=r['entry_trigger_time']+TF[r.get('trigger_tf','1m')])
         return r
+    async def manual_score_paper(self,sym,direction):
+        if not self.streamlined or direction not in ('LONG','SHORT'):raise ValueError('Invalid paper selection')
+        if self.lock.locked():raise ValueError('Scanner busy; retry after this scan completes')
+        async with self.lock:
+            c=dict(self.cfg);p=self.products.get(sym)
+            if not p or self.stats['state']!='Complete':raise ValueError('Complete a market scan first')
+            row=next((r for r in self.rows if r['symbol']==sym),None)
+            if not row or row.get('analysis_state')!='Analysed' or row.get('classic_scores',{}).get(direction,0)<PAPER_SCORE_MIN:raise ValueError('Current analysed core score is below 80 or unavailable')
+            reason=self.paper_block_reason(sym,c)
+            if reason:raise ValueError(reason)
+            keys=('5m','15m','1h','4h');values=await asyncio.gather(*(self.api.history(sym,k) for k in keys))
+            quotes=await self.api.tickers();self.tickers.update(quotes);self.last_quotes=time.time();q=quotes.get(sym,{})
+            reason=self.quote_reason(p,q,c) or self.paper_block_reason(sym,c)
+            if reason:raise ValueError(reason)
+            if any(self.cfg[k]!=v for k,v in c.items() if k not in ('auto','interval','research_auto_paper')):raise ValueError('Settings changed; retry')
+            ts=num(q.get('timestamp'));now=time.time()
+            if ts is not None and ts>1e15:ts/=1e6
+            elif ts is not None and ts>1e12:ts/=1000
+            if ts is None or not -10<=now-ts<=20:raise ValueError('Paper fill quote too old')
+            budget,left,reason=self.limits('paper')
+            if reason:raise ValueError(reason)
+            cfg={**c,'capital':c['paper_capital']+sum(t.get('realized',0) for t in self.store.data['trades'] if t['mode']=='paper')}
+            asset=p['underlying_asset']['symbol'].upper()
+            r=score_paper_setup(p,q,dict(zip(keys,values)),cfg,lambda d:self.api.context(asset,d),now,budget,left,direction)
+            r.update(symbol=sym,expires=r['entry_trigger_time']+300)
+            reason=self.signal_quote_reason(r,q)
+            if reason or time.time()>=r['expires']:raise ValueError(reason or 'Paper candle changed; retry')
+            sid=hashlib.sha256(f"score21:{sym}:{direction}:{r['entry_trigger_time']}".encode()).hexdigest()[:20]
+            if any(t.get('signal_id')==sid for t in self.store.data['trades']):raise ValueError('Paper signal already sampled for this candle')
+            t={**r,'id':uuid.uuid4().hex,'signal_id':sid,'mode':'paper','paper_only':True,'automatic_paper':False,'remaining':r['qty'],'step':spec(p)['step'],'initial_stop':r['stop'],'created':time.time(),'state':'Open','realized':0,'unrealized':None,'recommendation':'WAIT FOR CONFIRMATION','note':'Manual 80+ core-score paper test; quote proxy; not a qualified real signal'}
+            t['paper_cursor']=int(math.ceil(t['created']/60))*60
+            self.store.data['trades'].append(t)
+            try:self.store.save()
+            except Exception:
+                self.store.data['trades'].remove(t);raise RuntimeError('Paper record not saved')
+            return t
+
     def fast_visible(self,r):
         if r.get('status')!='Paper candidate' or not r.get('paper_only'):return False
         if self.stats['state']!='Complete' or self.cfg['kill'] or not self.cfg['auto'] or time.time()>=r['expires']:return False
