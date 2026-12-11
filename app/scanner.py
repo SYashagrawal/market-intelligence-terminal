@@ -3,9 +3,11 @@ from .engine import *
 from .providers import Providers
 from .entry import latest_closed,watch_candidate,refine_entry,WATCH_LIMIT,WATCH_INTERVAL
 from .timing import short_context,exhaustion_reason,research_setup,FAST_BATCH
+from .streamlined import streamlined_setup,StructuredRejection
 
 class Scanner:
-    def __init__(self,store,api):
+    def __init__(self,store,api,streamlined=False):
+        self.streamlined=streamlined
         self.store=store;self.api=api;self.lock=asyncio.Lock();self.rows=[];self.products={};self.tickers={};self.stats={'state':'Idle','discovered':0,'eligible':0,'liquid':0,'analysed':0,'attempted':0,'data_failed':0,'no_setup':0,'watchlist':0,'excluded':0,'waiting':0,'rejected':0,'long':0,'short':0,'last':None,'next':None};self.last_quotes=0;self.task=None;self.stop=False;self.last_monitor=0;self.started=time.time();self.last_watch=0;self.watch_task=None;self.watch_times={};self.stats.update(watch_checked=0,watch_last=None,watch_next=None,watch_error=None,watch_tracked=0,watch_promoted=0)
         self.fast_rows={};self.fast_times={};self.stats.update(fast_checked=0,fast_attempted=0,fast_last=None,fast_pending=0,fast_error=None)
     @property
@@ -66,6 +68,7 @@ class Scanner:
         return ''
     def signal_quote_reason(self,row,q):
         if not self.fresh(q):return 'Signal quote unavailable or stale'
+        if row.get('trigger_tf')=='5m' and any(not 0<=time.time()-ts<TF[tf] for tf,ts in row.get('confirmation_times',{}).items()):return 'Execution or context candle changed'
         book=q.get('quotes') or {};a=num(book.get('best_ask'));b=num(book.get('best_bid'))
         if not a or not b or a<b or (a-b)/((a+b)/2)*10000>self.cfg['max_spread_bps']:return 'Missing or wide bid/ask'
         d=1 if row['direction']=='LONG' else -1;e=a if d==1 else b;exit_px=b if d==1 else a
@@ -102,6 +105,21 @@ class Scanner:
         except (RuntimeError,ValueError,KeyError,TypeError,IndexError) as e:
             return {**row,'status':'Watchlist','reason':'Entry confirmation unavailable: '+str(e)}
     async def evaluate_candidates(self,sym,p,t,a,i,h,c,budget,left,asset):
+        if self.streamlined:
+            base={'symbol':sym,'parent_time':a[-1]['time'],'analysis_state':'Analysed','created':time.time(),'price':num(t.get('close')),'entry_path':'15m context / 5m execution'}
+            reason=self.quote_reason(p,t,c) or self.block_reason(sym,c)
+            if reason:return {**base,'status':'Rejected','reason':reason}
+            try:
+                f,hr,g=await asyncio.gather(self.api.history(sym,'5m'),self.api.history(sym,'1h'),self.api.history(sym,'4h'))
+                now=time.time()
+                r=streamlined_setup(p,t,{'5m':f,'15m':a,'1h':hr,'4h':g},c,lambda d:self.api.context(asset,d),now,budget,left)
+                return {**base,**r,'expires':r['entry_trigger_time']+300,'revalidated_at':now}
+            except (ValueError,RuntimeError,KeyError,TypeError,IndexError,ZeroDivisionError) as ex:
+                msg=str(ex)
+                if isinstance(ex,StructuredRejection) and ex.candidate:return {**base,**ex.candidate,'reason':msg}
+                # Recheck these during the next watchlist cycle; don't count missing data as no setup.
+                data=msg.startswith(('Fresh valid','Delta:','Delta rate','Executable quote','Invalid execution ATR'))
+                return {**base,'status':'Data failure' if data else 'No setup','analysis_state':'Data failure' if data else 'Analysed','reason':msg}
         candidates=setup(p,t,i,h,c,lambda d:self.api.context(asset,d),budget,left,return_all=True)
         first=None;checked=[];attempts=0
         for row in candidates:
@@ -126,14 +144,14 @@ class Scanner:
         sym=row['symbol'];reason=self.block_reason(sym,c)
         if any(self.cfg[k]!=v for k,v in c.items() if k not in ('auto','interval','research_auto_paper')):reason='Settings changed during analysis'
         if row.get('parent_time')!=a[-1]['time'] or not latest_closed(a,'15m',time.time()):reason='Parent candle changed; recheck required'
-        if row.get('entry_trigger_time') and not 0<=time.time()-row['entry_trigger_time']<60:reason='1m trigger expired before publication'
+        if row.get('entry_trigger_time') and not 0<=time.time()-row['entry_trigger_time']<TF[row.get('trigger_tf','1m')]:reason='Entry trigger expired before publication'
         if any(not 0<=time.time()-ts<TF[tf] for tf,ts in row.get('confirmation_times',{}).items()):reason='Confirmation candle changed; recheck required'
         if not reason:reason=self.quote_reason(self.products.get(sym,{}),self.tickers.get(sym,{}),c) or self.signal_quote_reason(row,self.tickers.get(sym,{}))
         budget,left,_=self.limits()
         if row.get('risk',0)>left+1e-9 or row.get('margin',0)>budget+1e-9:reason='Risk or margin budget changed'
         if reason:row.update(status='Rejected',reason=reason);return
         # No duplicate alert for the same direction, strategy and parent candle.
-        row['id']=hashlib.sha256(f'v17:{sym}:{row["direction"]}:{row["strategy"]}:{a[-1]["time"]}'.encode()).hexdigest()[:20]
+        row['id']=hashlib.sha256(f'{"v20" if row.get("trigger_tf")=="5m" else "v17"}:{sym}:{row["direction"]}:{row["strategy"]}:{row.get("entry_trigger_time") if row.get("trigger_tf")=="5m" else a[-1]["time"]}'.encode()).hexdigest()[:20]
         old=next((x for x in self.store.data['signals'] if x['id']==row['id']),None)
         if old:
             row['created']=old['created'];row['expires']=old['expires']
@@ -146,7 +164,7 @@ class Scanner:
                 old['status']='Invalidated';row.update(status='Invalidated',reason='Original risk budget no longer available');return
             row.update({k:v for k,v in old.items() if k not in ('watch_checked_at','revalidated_at')});row['revalidated_at']=time.time();old['revalidated_at']=row['revalidated_at'];return
         self.store.data['signals'].append(row.copy());self.store.data['signals']=self.store.data['signals'][-1000:];self.store.save()
-        await self.notify('signal:'+row['id'],f"MARKET INTELLIGENCE TERMINAL\n{sym} {row['direction']} | {row['strategy']}\nEntry {row['entry']} | Stop {row['stop']} | Target {row['target']}\nCore score {row['core_score']}/100 | Evidence {row['score']}/100 (not probability) | Net R/R 1:{row['rr']:.2f} (flexible)\nTarget method: {row['target_method']}\nQualification: {row.get('qualification_path','Strict')} | Entry: {row.get('entry_path','15m confirmed')}\nStop distance {row['stop_distance_pct']:.3f}% | Target distance {row['target_distance_pct']:.3f}%\nSized margin INR {row['margin']:.2f} | Planned risk INR {row['risk']:.2f} / effective budget {row['effective_risk_budget']:.2f} at {row['leverage']:g}x | Net reward INR {row['reward']:.2f}\nReference full allocation net loss at 1x INR {row['reference_loss_1x']:.2f}\nManual decision only. {os.getenv('APP_BASE_URL','')}")
+        await self.notify('signal:'+row['id'],f"MARKET INTELLIGENCE TERMINAL\n{sym} {row['direction']} | {row['strategy']}\nEntry {row['entry']} | Stop {row['stop']} | Target {row['target']}\nCore score {row['core_score']}/100 | Evidence {row['score']}/100 (not probability) | Net R/R 1:{row['rr']:.2f} (flexible)\nTarget method: {row['target_method']}\nQualification: {row.get('qualification_path','Strict')} | Entry: {row.get('entry_path','15m confirmed')}\nStop distance {row['stop_distance_pct']:.3f}% | Target distance {row['target_distance_pct']:.3f}%\nSized margin INR {row['margin']:.2f} | Planned risk INR {row['risk']:.2f} / effective budget {row['effective_risk_budget']:.2f} at {row['leverage']:g}x | Net reward INR {row['reward']:.2f}\nReference full allocation net loss at 1x INR {row['reference_loss_1x']:.2f}\nUnvalidated research signal. Manual decision only. {os.getenv('APP_BASE_URL','')}")
     async def scan(self):
         if self.lock.locked():return
         async with self.lock:
@@ -177,6 +195,7 @@ class Scanner:
                         if not latest_closed(a,'15m',time.time()) or not latest_closed(b,'1h',time.time()):raise ValueError('Stale closed candle history')
                         i,h=indicators(a),indicators(b);completed=True;self.stats['analysed']+=1;asset=p['underlying_asset']['symbol'].upper()
                         row=await self.evaluate_candidates(sym,p,t,a,i,h,c,budget,riskleft,asset)
+                        if row.get('analysis_state')=='Data failure':self.stats['analysed']-=1;self.stats['data_failed']+=1
                         row['derivatives']={k:t.get(k) for k in ('oi','funding_rate','mark_price','spot_price','quotes')}
                         if row['status']=='Qualified':
                             row['revalidated_at']=time.time()
@@ -189,17 +208,19 @@ class Scanner:
                     if time.time()-self.last_quotes>40:
                         self.tickers=await self.api.tickers();self.last_quotes=time.time()
                     self.rows.extend(await asyncio.gather(*(analyse(sym,p,self.tickers.get(sym,t),turn) for sym,p,t,turn in queue[pos:pos+8])))
-                self.rows.sort(key=lambda r:(r['status']=='Qualified',r.get('core_score',0)),reverse=True);self.stats.update(state='Complete',last=time.time(),watch_tracked=sum(watch_candidate(r) for r in self.rows),no_setup=sum(r['status']=='No setup' for r in self.rows),watchlist=sum(r['status']=='Watchlist' for r in self.rows),rejected=sum(r['status']=='Rejected' for r in self.rows),long=sum(r['status']=='Qualified' and r['direction']=='LONG' for r in self.rows),short=sum(r['status']=='Qualified' and r['direction']=='SHORT' for r in self.rows))
+                self.rows.sort(key=lambda r:(r['status']=='Qualified',r.get('core_score',0)),reverse=True);self.stats.update(state='Complete',last=time.time(),watch_tracked=sum(self.is_watch_candidate(r) for r in self.rows),no_setup=sum(r['status']=='No setup' for r in self.rows),watchlist=sum(r['status']=='Watchlist' for r in self.rows),rejected=sum(r['status']=='Rejected' for r in self.rows),long=sum(r['status']=='Qualified' and r['direction']=='LONG' for r in self.rows),short=sum(r['status']=='Qualified' and r['direction']=='SHORT' for r in self.rows))
                 active_ids={r.get('id') for r in self.rows if r['status']=='Qualified'}
                 for signal in self.store.data['signals']:
                     if signal['status']=='Qualified' and signal['id'] not in active_ids:signal['status']='Invalidated'
             except Exception as e:self.stats.update(state='Unavailable',error=type(e).__name__)
             finally:self.stats['next']=time.time()+self.cfg['interval'];self.store.save()
+    def is_watch_candidate(self,r):
+        return watch_candidate(r) or (self.streamlined and r.get('analysis_state')=='Analysed' and r.get('blocking_reason','').startswith(('Price moved away','No room','Net reward below','Structural stop exceeds')))
     async def revalidate(self):
         if self.lock.locked() or not self.cfg['auto'] or self.stats['state']!='Complete':return
         async with self.lock:
             c=dict(self.cfg);started=time.time();self.last_watch=started
-            pool=[r for r in self.rows if watch_candidate(r)]
+            pool=[r for r in self.rows if self.is_watch_candidate(r)]
             self.stats.update(watch_last=started,watch_next=started+WATCH_INTERVAL,watch_tracked=len(pool),watch_checked=0,watch_error=None,watch_promoted=0)
             if not pool:return
             active=sorted([r for r in pool if r['status']=='Qualified'],key=lambda r:r.get('revalidated_at',0))
@@ -256,15 +277,16 @@ class Scanner:
     async def fast_candidate(self,sym,p,t,c):
         reason=self.quote_reason(p,t,c) or self.paper_block_reason(sym,c)
         if reason:raise ValueError(reason)
-        keys=('1m','5m','15m','1h','4h')
+        keys=('5m','15m','1h','4h') if self.streamlined else ('1m','5m','15m','1h','4h')
         values=await asyncio.gather(*(self.api.history(sym,k) for k in keys))
         budget,left,_=self.limits('paper');asset=p['underlying_asset']['symbol'].upper()
         cfg={**c,'capital':c['paper_capital']+sum(x.get('realized',0) for x in self.store.data['trades'] if x['mode']=='paper')}
-        now=time.time();r=research_setup(p,t,dict(zip(keys,values)),cfg,lambda d:self.api.context(asset,d),now,budget,left)
+        now=time.time();fn=streamlined_setup if self.streamlined else research_setup;r=fn(p,t,dict(zip(keys,values)),cfg,lambda d:self.api.context(asset,d),now,budget,left)
+        if self.streamlined:r.update(status='Paper candidate',paper_only=True,reason='V2.0 research signal; paper execution only')
         if not self.fresh(t):raise ValueError('Quote expired during experimental check')
         if self.paper_block_reason(sym,c):raise ValueError('Paper risk changed during check')
         if any(self.cfg[k]!=v for k,v in c.items() if k not in ('auto','interval','research_auto_paper')):raise ValueError('Settings changed during research')
-        r.update(symbol=sym,id=hashlib.sha256(f"paper19:{sym}:{r['direction']}:{r['entry_trigger_time']}".encode()).hexdigest()[:20],created=now,expires=r['entry_trigger_time']+60)
+        r.update(symbol=sym,id=hashlib.sha256(f"{'paper20' if self.streamlined else 'paper19'}:{sym}:{r['direction']}:{r['entry_trigger_time']}".encode()).hexdigest()[:20],created=now,expires=r['entry_trigger_time']+TF[r.get('trigger_tf','1m')])
         return r
     def fast_visible(self,r):
         if r.get('status')!='Paper candidate' or not r.get('paper_only'):return False
@@ -287,7 +309,7 @@ class Scanner:
         book=q['quotes'];ask=float(book['best_ask']);bid=float(book['best_bid']);entry=ask if r['direction']=='LONG' else bid
         cfg={**c,'capital':c['paper_capital']+sum(t.get('realized',0) for t in self.store.data['trades'] if t['mode']=='paper')}
         sized=size_trade(p,entry,r['stop'],r['target'],r['direction'],cfg,(ask-bid)/((ask+bid)/2)*10000,budget,left)
-        t={**sized,'id':uuid.uuid4().hex,'signal_id':r['id'],'symbol':sym,'direction':r['direction'],'strategy':r['strategy'],'entry_path':r['entry_path'],'paper_only':True,'mode':'paper','remaining':sized['qty'],'step':spec(p)['step'],'initial_stop':sized['stop'],'created':time.time(),'state':'Open','realized':0,'unrealized':None,'recommendation':'WAIT FOR CONFIRMATION','note':'V1.9 experimental paper entry; quote proxy, not exchange execution','automatic_paper':automatic}
+        t={**sized,'id':uuid.uuid4().hex,'signal_id':r['id'],'symbol':sym,'direction':r['direction'],'strategy':r['strategy'],'entry_path':r['entry_path'],'paper_only':True,'mode':'paper','remaining':sized['qty'],'step':spec(p)['step'],'initial_stop':sized['stop'],'created':time.time(),'state':'Open','realized':0,'unrealized':None,'recommendation':'WAIT FOR CONFIRMATION','note':'Research paper entry; quote proxy, not exchange execution','automatic_paper':automatic}
         t['paper_cursor']=int(math.ceil(t['created']/60))*60
         self.store.data['trades'].append(t)
         try:self.store.save()
@@ -302,7 +324,7 @@ class Scanner:
             pool=[r for r in self.rows if r.get('analysis_state')=='Analysed' and r['symbol'] in self.products]
             self.stats['fast_pending']=len(pool)
             if c['kill'] or not pool:return
-            pool.sort(key=lambda r:(self.fast_times.get(r['symbol'],0),-r.get('core_score',r.get('diagnostic_core_score',0))))
+            pool.sort(key=lambda r:(0 if r.get('status')=='Qualified' and self.fast_times.get(r['symbol'],0)<r.get('entry_trigger_time',0) else 1,self.fast_times.get(r['symbol'],0),-r.get('core_score',r.get('diagnostic_core_score',0))))
             try:
                 quotes=await asyncio.wait_for(self.api.tickers(),timeout=12);self.tickers.update(quotes);self.last_quotes=time.time()
                 async def check(old):
