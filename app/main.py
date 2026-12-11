@@ -74,7 +74,7 @@ def state():
         if stored and stored['status']!='Qualified':r['status']=stored['status']
         if r.get('status')=='Qualified' and (now>r.get('expires',0) or now-r.get('revalidated_at',r.get('created',0))>180 or now-sc.last_quotes>120 or sc.cfg['kill'] or sc.stats['state']!='Complete' or bool(sc.signal_quote_reason(r,sc.tickers.get(r['symbol'],{})))):r.update(status='Expired',reason='Expired, stale or kill switch')
         rows.append(r)
-    return {'strategy_policy':'V2.0 5m structured execution' if sc.streamlined else 'Legacy','stats':sc.stats,'rows':rows,'research_rows':[{**r,'active':sc.fast_visible(r)} for r in sc.fast_rows.values() if r.get('status')=='Paper candidate']+[r for r in sc.fast_rows.values() if r.get('status')!='Paper candidate'],'research_events':db().data.get('research_events',[])[-30:],'settings':sc.cfg,'trades':db().data['trades'],'signals':db().data['signals'][-100:],'backtests':[{k:v for k,v in b.items() if k!='trades'} for b in db().data['backtests'][-5:]],'market':{k:sc.tickers.get(k,{}) for k in ('BTCUSD','ETHUSD')},'breadth':{'up':sum(num(t.get('ltp_change_24h'),0)>0 for t in sc.tickers.values()),'down':sum(num(t.get('ltp_change_24h'),0)<0 for t in sc.tickers.values())},'news':api().news,'macro':api().macro,'health':{**api().health,'Database':{'state':'Persistent PostgreSQL' if db().pg else 'SQLite — ephemeral on Render'},'WebSocket':api().health.get('WebSocket',{'state':'Initializing / REST fallback'}),'Account':{'state':'Manual capital / optional balance check'}},'alerts':list(db().data['alerts'].values())[-30:],'limits':sc.limits(),'exchange_status':api().market_status,'mark_stream':api().marks,'server_time':now,'started':sc.started,'last_quotes':sc.last_quotes}
+    return {'strategy_policy':'V2.1 5m structured execution' if sc.streamlined else 'Legacy','stats':sc.stats,'rows':rows,'research_rows':[{**r,'active':sc.fast_visible(r)} for r in sc.fast_rows.values() if r.get('status')=='Paper candidate']+[r for r in sc.fast_rows.values() if r.get('status')!='Paper candidate'],'research_events':db().data.get('research_events',[])[-30:],'settings':sc.cfg,'trades':db().data['trades'],'signals':db().data['signals'][-100:],'backtests':[{k:v for k,v in b.items() if k!='trades'} for b in db().data['backtests'][-5:]],'market':{k:sc.tickers.get(k,{}) for k in ('BTCUSD','ETHUSD')},'breadth':{'up':sum(num(t.get('ltp_change_24h'),0)>0 for t in sc.tickers.values()),'down':sum(num(t.get('ltp_change_24h'),0)<0 for t in sc.tickers.values())},'news':api().news,'macro':api().macro,'health':{**api().health,'Database':{'state':'Persistent PostgreSQL' if db().pg else 'SQLite — ephemeral on Render'},'WebSocket':api().health.get('WebSocket',{'state':'Initializing / REST fallback'}),'Account':{'state':'Manual capital / optional balance check'}},'alerts':list(db().data['alerts'].values())[-30:],'limits':sc.limits(),'exchange_status':api().market_status,'mark_stream':api().marks,'server_time':now,'started':sc.started,'last_quotes':sc.last_quotes}
 @app.post('/api/scan')
 async def scan():
     sc=s()
@@ -123,6 +123,14 @@ async def research_paper(id:str):
             sc.record_fast_paper(r,q,c)
             return {'message':'Experimental paper position recorded. No exchange order placed.'}
         except (ValueError,RuntimeError,KeyError,TypeError,ZeroDivisionError) as e:raise HTTPException(400,str(e))
+@app.post('/api/paper-score/{symbol}')
+async def paper_score(symbol:str,req:Request):
+    d=await req.json()
+    if not isinstance(d,dict) or set(d)!={'direction'} or d.get('direction') not in ('LONG','SHORT'):raise HTTPException(400,'Only a paper direction is accepted')
+    try:
+        t=await s().manual_score_paper(symbol,d['direction'])
+        return {'message':f"Paper position opened: {t['symbol']} {t['direction']}; simulated only",'trade_id':t['id']}
+    except (ValueError,RuntimeError,KeyError,TypeError,IndexError,ZeroDivisionError) as e:raise HTTPException(400,str(e))
 @app.post('/api/trade')
 async def trade(req:Request):
     d=await req.json();sc=s();x=next((x for x in db().data['signals'] if x['id']==d.get('id')),None);mode=d.get('mode');
