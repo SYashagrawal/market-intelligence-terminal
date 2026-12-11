@@ -3,7 +3,7 @@
 15m supplies context; 1h/4h supply levels and trend context, not duplicate
 ADX/EMA direction gates. No look-ahead: only completed bars are accepted.
 """
-from .engine import indicators, candles, num, spec, size_trade, RiskRejection, TF
+from .engine import indicators, candles, num, spec, size_trade, RiskRejection, TF, score
 from .entry import latest_closed
 
 MODEL='5m structured execution'
@@ -11,6 +11,12 @@ PULLBACK='5m pullback continuation'
 BREAKOUT='5m range breakout'
 REVERSAL='5m level reaction'
 MODELS=(MODEL,PULLBACK,BREAKOUT,REVERSAL)
+PAPER_SCORE_MODEL='V2.1 core-score paper test'
+PAPER_SCORE_MIN=80
+
+def classic_scores(i,h,ticker):
+    return {d:score(i,h,d,ticker)['core_score'] for d in ('LONG','SHORT')}
+
 
 class StructuredRejection(ValueError):
     def __init__(self, reasons, candidate=None):
@@ -27,7 +33,7 @@ def levels(rows, n=32):
     return highs,lows
 
 
-def streamlined_setup(product,ticker,series,cfg,context,at,available,risk_available,*,prepared=None,model='All',direction='Both'):
+def streamlined_setup(product,ticker,series,cfg,context,at,available,risk_available,*,prepared=None,model='All',direction='Both',paper_score_only=False):
     if model not in ('All',*MODELS):raise ValueError('Unknown streamlined strategy')
     if direction not in ('Both','LONG','SHORT'):raise ValueError('Unknown direction')
     for tf in ('5m','15m','1h','4h'):
@@ -65,31 +71,37 @@ def streamlined_setup(product,ticker,series,cfg,context,at,available,risk_availa
             # Level must have been touched and reclaimed by latest 15m close.
             reaction=any(abs(extreme-lvl)<=.35*i['atr'] and s*(i['price']-lvl)>=.15*i['atr'] for lvl in own)
             strong_opposed=all(x['trend']==-s and x['adx']>=25 for x in (hi,gi))
-            if not (aligned or reaction):raise ValueError('15m context: neither directional bias nor confirmed level reaction')
+            if not paper_score_only and not (aligned or reaction):raise ValueError('15m context: neither directional bias nor confirmed level reaction')
             major=major_lows if s==1 else major_highs
             major_reaction=any(abs(extreme-lvl)<=.35*i['atr'] and s*(i['price']-lvl)>=.15*i['atr'] for lvl in major) and s*(p[-1]['close']-p[-1]['open'])>0
             if strong_opposed and not major_reaction:raise ValueError('Strong opposing 1h AND 4h; no 15m level reaction')
             # One 5m price-action trigger, not MACD+ROC+ADX+1m+3m agreement.
             rng=last['high']-last['low'];body=s*(close-last['open'])
             location=(close-last['low'])/rng if s==1 and rng>0 else (last['high']-close)/rng if rng>0 else 0
-            if body<.15*atr or location<.60 or last['volume']<=0:raise ValueError('5m directional close pending')
+            if last['volume']<=0:raise ValueError('5m volume unavailable')
+            if not paper_score_only and (body<.10*atr or location<.55):raise ValueError('5m directional close pending')
+            if paper_score_only:
+                if classic_scores(i,hi,ticker)[d]<PAPER_SCORE_MIN:raise ValueError('Core score below 80')
+                # No forced entry merely because an older timeframe scores highly.
+                if s*(close-fi['ema9'])<0 and (s*fi['macd_hist']<0 or s*(close-prev['close'])<0):raise ValueError('5m momentum is adverse; paper entry blocked')
             barrier=max(x['high'] for x in f[-4:-1]) if s==1 else min(x['low'] for x in f[-4:-1])
             breakout=s*(close-barrier)>0
             ema9=fi['ema9'];touch=min(x['low'] for x in f[-4:-1]) if s==1 else max(x['high'] for x in f[-4:-1])
             reclaim=s*(touch-ema9)<=.25*atr and s*(close-ema9)>0 and s*(close-(prev['high'] if s==1 else prev['low']))>0
-            if not (breakout or reclaim):raise ValueError('5m breakout or pullback restart pending')
+            if not paper_score_only and not (breakout or reclaim):raise ValueError('5m breakout or pullback restart pending')
             if abs(close-fi['ema20'])>2.5*atr:raise ValueError('5m price extended; do not chase')
             # Single adverse directional momentum veto, not a simultaneous positive stack.
             if s*(fi['ema9']-fi['ema20'])<0 and s*fi['macd_hist']<0 and s*fi['roc']<0:raise ValueError('5m momentum still adverse')
-            name=REVERSAL if reaction and (not aligned or strong_opposed) else PULLBACK if reclaim else BREAKOUT
+            name=PAPER_SCORE_MODEL if paper_score_only else REVERSAL if reaction and (not aligned or strong_opposed) else PULLBACK if reclaim else BREAKOUT
             if model not in ('All',MODEL,name):raise ValueError('Selected setup type not present')
             evidence=[('15m context',True,25),('5m structural trigger',True,35),('15m direction aligned',aligned,10),('1h/4h not both opposing',not strong_opposed,10),('5m volume >= 1x',fi['relative_volume']>=1,10),('5m momentum supportive',s*fi['macd_hist']>0,10)]
-            points=sum(w for _,ok,w in evidence if ok)
-            candidate={'direction':d,'strategy':name,'core_score':points,'score':points,'qualification_path':'V2.0 role-based','entry_path':'15m context / 5m execution','entry_trigger_time':trigger,'trigger_tf':'5m','probability':'Not validated'}
+            legacy=score(i,hi,d,ticker,context(d)) if paper_score_only else None
+            points=legacy['core_score'] if legacy else sum(w for _,ok,w in evidence if ok)
+            candidate={'direction':d,'strategy':name,'core_score':points,'score':points,'qualification_path':'V2.1 manual score paper' if paper_score_only else 'V2.0 role-based','entry_path':'15m core score / 5m paper risk' if paper_score_only else '15m context / 5m execution','entry_trigger_time':trigger,'trigger_tf':'5m','probability':'Not validated'}
             e=a if s==1 else b
             if max(abs(e-close),abs(live-close))>.6*atr:raise ValueError('Price moved away from 5m trigger; do not chase')
             # Actual local 5m invalidation level, including trigger bar; never clip to 1%.
-            swing=f[-4:];boundary=min(x['low'] for x in swing) if s==1 else max(x['high'] for x in swing)
+            swing=f[-3:] if paper_score_only else f[-4:];boundary=min(x['low'] for x in swing) if s==1 else max(x['high'] for x in swing)
             if s*(e-boundary)<=0:raise ValueError('Local protective swing invalid')
             stop=e-s*max(s*(e-boundary)+max(tick,.15*atr),.65*atr)
             # Dynamic target, capped at nearest known obstacle and 3 ATR projection.
@@ -102,7 +114,7 @@ def streamlined_setup(product,ticker,series,cfg,context,at,available,risk_availa
             target=e+s*distance
             sized=size_trade(product,e,stop,target,d,cfg,spread,available,risk_available)
             # Advisory evidence score. No duplicated score cutoff after the hard gates.
-            results.append({**sized,'direction':d,'strategy':name,'core_score':points,'score':points,'coverage':None,'probability':'Not validated','evidence':[{'name':n,'state':'Pass' if ok else 'Fail','weight':w} for n,ok,w in evidence],'entry_path':'15m context / 5m execution','qualification_path':'V2.0 role-based','target_method':method,'entry_atr':atr,'entry_trigger_time':trigger,'trigger_tf':'5m','confirmation_times':{k:series[k][-1]['time']+TF[k] for k in ('5m','15m','1h','4h')},'status':'Qualified','reason':'5m price-action trigger, context and estimated risk passed','alignment':{'15m':i['trend'],'1h':hi['trend'],'4h':gi['trend'],'5m':fi['trend']}})
+            results.append({**sized,'direction':d,'strategy':name,'core_score':points,'score':legacy['score'] if legacy else points,'coverage':legacy['coverage'] if legacy else None,'probability':'Not validated','evidence':legacy['evidence'] if legacy else [{'name':n,'state':'Pass' if ok else 'Fail','weight':w} for n,ok,w in evidence],'entry_path':'15m core score / 5m paper risk' if paper_score_only else '15m context / 5m execution','qualification_path':'V2.1 manual score paper' if paper_score_only else 'V2.0 role-based','target_method':method,'entry_atr':atr,'entry_trigger_time':trigger,'trigger_tf':'5m','confirmation_times':{k:series[k][-1]['time']+TF[k] for k in ('5m','15m','1h','4h')},'status':'Paper candidate' if paper_score_only else 'Qualified','paper_only':paper_score_only,'reason':'Score-based simulation; standard trigger not required; risk checks passed' if paper_score_only else '5m price-action trigger, context and estimated risk passed','alignment':{'15m':i['trend'],'1h':hi['trend'],'4h':gi['trend'],'5m':fi['trend']}})
         except ValueError as ex:
             reasons.append(f'{d}: {ex}')
             if candidate:
@@ -110,3 +122,8 @@ def streamlined_setup(product,ticker,series,cfg,context,at,available,risk_availa
                 candidate.update(blocking_reason=str(ex),status='Watchlist' if str(ex).startswith('Price moved away') else 'Rejected');blocked.append(candidate)
     if not results:raise StructuredRejection(reasons,max(blocked,key=lambda r:r['core_score']) if blocked else None)
     return max(results,key=lambda r:(r['core_score'],r['rr']))
+
+
+def score_paper_setup(product,ticker,series,cfg,context,at,available,risk_available,direction,*,prepared=None):
+    if direction not in ('LONG','SHORT'):raise ValueError('Select a single paper direction')
+    return streamlined_setup(product,ticker,series,cfg,context,at,available,risk_available,prepared=prepared,direction=direction,paper_score_only=True)
